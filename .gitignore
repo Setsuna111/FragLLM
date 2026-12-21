@@ -1,5 +1,6 @@
 data/
 data_*/
+!data_process_v2/
 checkpoints*/
 tensorboard_logs/
 .vscode/
@@ -52,3 +53,16 @@ sh_djy/
 **/__pycache__/
 eval_results/
 eval_local/
+codex_runs/
+analysis/*/codex_runs/
+data_v2_backup/
+data_v2_swissprot/
+.pytest_cache/
+outputs/
+logs/
+*.log
+figures/
+AGENTS.md
+PROJECT.md
+EXPERIMENTS.md
+.codex
