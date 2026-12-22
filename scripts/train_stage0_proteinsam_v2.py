@@ -159,7 +159,19 @@ def lr_factor(step, warmup, total):
     return .5 * (1 + math.cos(math.pi * min(1., (step - warmup) / max(1, total - warmup))))
 
 
-def update(model, batch, optimizer, scheduler, device, check_grad=False):
+def build_stage0_optimizer(model, *, lr, weight_decay, beta2, adam_eps):
+    decay, no_decay = [], []
+    for _, p in model.named_parameters():
+        if p.requires_grad:
+            # Only linear weights are matrices. The learned background token is 3D.
+            (decay if p.ndim == 2 else no_decay).append(p)
+    return torch.optim.AdamW([
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ], lr=lr, betas=(0.9, beta2), eps=adam_eps)
+
+
+def update(model, batch, optimizer, scheduler, device, check_grad=False, *, stats=None):
     model.train()
     optimizer.zero_grad(set_to_none=True)
     x, valid, p, y, _, point_pos = (t.to(device) for t in batch)
@@ -172,9 +184,11 @@ def update(model, batch, optimizer, scheduler, device, check_grad=False):
     if check_grad:
         sites = y & (y.sum(1, keepdim=True) == 1)
         assert sites.any() and output["mask_logits"].grad[sites].abs().min() > 0
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
     optimizer.step()
     scheduler.step()
+    if stats is not None:
+        stats["gnorm"] = grad_norm.item()
     return loss.detach().item()
 
 
@@ -316,10 +330,13 @@ def main():
     p.add_argument("--probe-min-disc-f1", type=float, default=.15)
     p.add_argument("--save-every-steps", type=int, default=0,
                    help="Save every N steps within each epoch (0 saves only after validation)")
-    p.add_argument("--warmup-steps", type=int, default=500)
+    p.add_argument("--warmup-steps", type=int, default=1000)
     p.add_argument("--max-seq-len", type=int, default=2048)
     p.add_argument("--batch-size", type=int, default=8)
-    p.add_argument("--lr", type=float, default=5e-5)
+    p.add_argument("--lr", type=float, default=2e-5)
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--beta2", type=float, default=0.98)
+    p.add_argument("--adam-eps", type=float, default=1e-6)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--null-position-prob", type=float, default=0.20)
@@ -329,6 +346,12 @@ def main():
     for name in ("save_every_steps", "length_bucket_mult", "probe_at_step", "max_steps"):
         if getattr(a, name) < 0:
             raise ValueError(f"--{name.replace('_', '-')} must be nonnegative")
+    if not math.isfinite(a.weight_decay) or a.weight_decay < 0:
+        raise ValueError("--weight-decay must be finite and nonnegative")
+    if not 0 < a.beta2 < 1:
+        raise ValueError("--beta2 must be in (0, 1)")
+    if not math.isfinite(a.adam_eps) or a.adam_eps <= 0:
+        raise ValueError("--adam-eps must be finite and positive")
     world, rank = int(os.getenv("WORLD_SIZE", 1)), int(os.getenv("RANK", 0))
     device = _local_device()
     if world > 1:
@@ -365,7 +388,8 @@ def train_stage0(a, device, rank, world):
     # A step cap changes the stopping point, never the underlying learning rate schedule.
     stop_step = min(total, a.max_steps) if a.max_steps else total
     warm = min(a.warmup_steps, total // 2)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr)
+    opt = build_stage0_optimizer(model, lr=a.lr, weight_decay=a.weight_decay,
+                                 beta2=a.beta2, adam_eps=a.adam_eps)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: lr_factor(step, warm, total))
     a.output_dir.mkdir(parents=True, exist_ok=True)
     last = a.output_dir / "last_checkpoint.pt"
@@ -426,11 +450,13 @@ def train_stage0(a, device, rank, world):
         rank_indices = epoch_indices(train, a, epoch, rank, world)
         active_indices = rank_indices[in_epoch_step * a.batch_size:]
         for batch in loader(train, active_indices, loader_rng):
-            loss = update(train_model, batch, opt, sched, device)
+            stats = {} if rank == 0 and (step < 5 or (step + 1) % 100 == 0) else None
+            loss = update(train_model, batch, opt, sched, device, stats=stats)
             step += 1
             in_epoch_step += 1
-            if not rank and (step <= 5 or step % 100 == 0):
-                print("step", step, "loss", loss, "lr", sched.get_last_lr(), flush=True)
+            if stats is not None:
+                print("step", step, "loss", loss, "lr", sched.get_last_lr(),
+                      "gnorm", stats["gnorm"], "pos_scale", model.pos_scale.item(), flush=True)
             probe = step == a.probe_at_step > 0
             completed = in_epoch_step == steps_per_epoch
             stopping = step >= stop_step

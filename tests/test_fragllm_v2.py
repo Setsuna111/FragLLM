@@ -33,7 +33,7 @@ from scripts.train_fragllm_v2 import (configure_stage, optimizer_groups, restore
                                       save_trainables, FragTrainer, TrainingArguments)
 from scripts.precompute_qwen_stage0_prompts import prompt_key, prompt_ids, precompute
 from scripts.train_stage0_proteinsam_v2 import (Stage0Dataset, collate, update, evaluate, lr_factor,
-                                                combined_f1, save_resume_checkpoint,
+                                                build_stage0_optimizer, combined_f1, save_resume_checkpoint,
                                                 load_resume_checkpoint)
 from scripts.merge_lora_v2 import merge_model, export_merged
 
@@ -444,14 +444,49 @@ def test_sam_two_way_cross_attention_gradients_nonzero():
 
     for layer in sam.decoder.layers:
         for attn in (layer.p2r_attn, layer.r2p_attn, layer.res_self_attn):
-            check(attn.in_proj_weight.grad)
-            for grad in attn.in_proj_weight.grad.chunk(3):
-                check(grad)
+            for module in (attn.q_proj, attn.k_proj, attn.v_proj, attn.out_proj,
+                           attn.q_norm, attn.k_norm):
+                check(module.weight.grad)
     check(sam.decoder.bg_token.grad)
     check(sam.pos_scale.grad)
-    for module in (sam.esm_norm, sam.decoder.res_head, sam.decoder.prompt_head):
+    for module in (sam.esm_norm, sam.decoder.res_head, sam.decoder.prompt_head,
+                   sam.decoder.res_feat_norm, sam.decoder.prompt_feat_norm):
         for param in module.parameters():
             check(param.grad)
+
+
+@torch.no_grad()
+def test_sam_qk_norm_bounds_attention_logits_under_weight_scaling(monkeypatch):
+    # Keep the production head dimension (320) and the two prompt/background keys.
+    sam = ProteinSAMV2(640, 48, num_heads=2, intermediate_size=64).eval()
+    attn = sam.decoder.layers[1].r2p_attn
+    query, mem = torch.randn(2, 16, 640), torch.randn(2, 2, 640)
+    # Isolate multiplicative scaling of the two weight matrices.
+    attn.q_proj.bias.zero_()
+    attn.k_proj.bias.zero_()
+    logits = []
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def record(q, k, v, **kwargs):
+        logits.append((q @ k.transpose(-1, -2)) / math.sqrt(attn.head_dim))
+        return sdpa(q, k, v, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record)
+
+    def run():
+        assert torch.isfinite(attn(query, mem, mem)).all()
+        heads = (attn.num_heads, attn.head_dim)
+        q = attn.q_proj(query).unflatten(-1, heads).transpose(1, 2)
+        k = attn.k_proj(mem).unflatten(-1, heads).transpose(1, 2)
+        return (q @ k.transpose(-1, -2)).abs().max() / math.sqrt(attn.head_dim)
+
+    raw = run()
+    attn.q_proj.weight.mul_(100)
+    attn.k_proj.weight.mul_(100)
+    torch.testing.assert_close(run(), raw * 10_000)
+    before, after = logits
+    assert after.shape == (2, 2, 16, 2) and 0 < after.abs().max() < 50
+    torch.testing.assert_close(after, before, rtol=1e-3, atol=1e-4)
 
 
 def test_sam_spatial_variance_and_single_residue_overfit():
@@ -905,6 +940,33 @@ def test_stage0_prompt_hash_sharding_and_resume(tmp_path, monkeypatch, world):
     check_merged()
 
 
+def test_stage0_adamw_param_groups_and_grad_norm():
+    sam = ProteinSAMV2(32, 48, num_heads=4, intermediate_size=64, dropout=0.)
+    opt = build_stage0_optimizer(sam, lr=2e-5, weight_decay=0.01, beta2=0.98, adam_eps=1e-6)
+    params = [p for p in sam.parameters() if p.requires_grad]
+    decay, no_decay = opt.param_groups
+    assert decay["weight_decay"] == 0.01 and no_decay["weight_decay"] == 0.
+    assert set(decay["params"]) == {p for p in params if p.ndim == 2}
+    assert set(no_decay["params"]) == {p for p in params if p.ndim != 2}
+    assert len(decay["params"]) + len(no_decay["params"]) == len(params)
+    for group in opt.param_groups:
+        assert group["betas"] == (0.9, 0.98) and group["eps"] == 1e-6
+
+    data = collate([(torch.randn(n, 32), torch.randn(48), torch.arange(n) == 3,
+                     [True, True, False, False], 3) for n in (16, 12)])
+    x, valid, prompt, y, _, points = data
+    loss = sam(x, valid, prompt, y, point_positions=points)["loss"]
+    grads = torch.autograd.grad(loss, params)
+    expected = torch.cat([g.flatten() for g in grads]).norm().item()
+    assert expected > 1.
+    stats = {}
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 1.)
+    result = update(sam, data, opt, sched, torch.device("cpu"), stats=stats)
+    assert isinstance(result, float) and result == loss.item()
+    assert stats["gnorm"] == pytest.approx(expected, rel=1e-5)
+    assert torch.cat([p.grad.flatten() for p in params]).norm() <= 1.00001
+
+
 def test_stage0_real_rows_and_frozen_prompts(tmp_path):
     root = tmp_path / "tiny"
     root.mkdir()
@@ -1035,6 +1097,10 @@ def test_stage0_cli_dual_validation_and_resume(tmp_path, monkeypatch, capsys):
     first = torch.load(path, weights_only=True)
     assert first["train_args"]["max_seq_len"] == 2048
     assert first["train_args"]["null_position_prob"] == 0.20
+    assert first["train_args"]["warmup_steps"] == 1000 and first["train_args"]["lr"] == 2e-5
+    decay, no_decay = first["optimizer_state_dict"]["param_groups"]
+    assert decay["weight_decay"] == 0.01 and no_decay["weight_decay"] == 0.
+    assert decay["betas"] == (0.9, 0.98) and decay["eps"] == 1e-6
     assert (first["epoch"], first["step"]) == (0, 2)
     argv.append("--resume")
     stage0.main()
@@ -1042,8 +1108,10 @@ def test_stage0_cli_dual_validation_and_resume(tmp_path, monkeypatch, capsys):
     last = torch.load(path, weights_only=True)
     assert (last["epoch"], last["step"]) == (1, 3)
     assert last["scheduler_state_dict"]["last_epoch"] == 3
-    reports = [json.loads(line[4:]) for line in capsys.readouterr().out.splitlines()
-               if line.startswith("val {")]
+    lines = capsys.readouterr().out.splitlines()
+    steps = [line for line in lines if line.startswith("step ")]
+    assert len(steps) == 3 and all(" gnorm " in line and " pos_scale " in line for line in steps)
+    reports = [json.loads(line[4:]) for line in lines if line.startswith("val {")]
     assert [(m["epoch"], m["step"]) for m in reports] == [(0, 2), (1, 3)]
     for m in reports:
         point, sem = m["point_guided"]["Overall"], m["semantic_only"]["Overall"]
@@ -1250,13 +1318,16 @@ def test_stage0_prob_std_ignores_padding_and_short_rows():
     assert evaluate(model, [], torch.device("cpu"))["prob_std"] == 0.
 
 
-@pytest.mark.parametrize("option", ["--save-every-steps", "--max-steps", "--probe-at-step",
-                                    "--length-bucket-mult"])
-def test_stage0_cli_rejects_negative_save_every_steps(monkeypatch, tmp_path, option):
+@pytest.mark.parametrize("option, value", [
+    ("--save-every-steps", "-1"), ("--max-steps", "-1"), ("--probe-at-step", "-1"),
+    ("--length-bucket-mult", "-1"), ("--weight-decay", "-1"), ("--beta2", "0"),
+    ("--beta2", "1"), ("--adam-eps", "0"),
+])
+def test_stage0_cli_rejects_invalid_settings(monkeypatch, tmp_path, option, value):
     from scripts import train_stage0_proteinsam_v2 as stage0
 
     monkeypatch.setattr(sys, "argv", ["stage0", "--feature-store", "unused", "--prompt-store", "unused",
-                                     "--output-dir", str(tmp_path), option, "-1"])
+                                     "--output-dir", str(tmp_path), option, value])
     with pytest.raises(ValueError, match=option):
         stage0.main()
 
@@ -1493,8 +1564,9 @@ def test_real_9b_trainable_budget_without_loading_weights(tok):
         assert m.lm_head.base_weight not in trainable
         count = sum(p.numel() for p in trainable)
         # Two-way SAM + modality and fragment adapters + two 5-row token tables.
-        assert sum(w.numel() for w in m.protein_sam.parameters()) == 203_996_162
-        base = 203_996_162 + 13_637_632 + 96_024_847 + 40_960
+        sam_params = sum(w.numel() for w in m.protein_sam.parameters())
+        assert sam_params == 204_008_962
+        base = sam_params + 13_637_632 + 96_024_847 + 40_960
         assert count == base + (80_216_064 if stage == 2 else 0)
 
 

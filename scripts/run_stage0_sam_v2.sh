@@ -21,9 +21,9 @@ export PROMPT_STORE="${FRAGLLM_PROMPT_STORE:-$(dirname "$DATA_DIR")/07_stage0_qw
 export CKPT_DIR="${FRAGLLM_CKPT_DIR:-$REPO_ROOT/checkpoints/v2_stage0_proteinsam}"
 CACHE_DIR="${FRAGLLM_CACHE_DIR:-$REPO_ROOT/../cache}"
 export HF_HOME="$CACHE_DIR/huggingface" TORCH_HOME="$CACHE_DIR/torch"
-export TRITON_CACHE_DIR="$CACHE_DIR/triton" XDG_CACHE_HOME="$CACHE_DIR/xdg" TMPDIR="$CACHE_DIR/tmp"
+export TRITON_CACHE_DIR="$CACHE_DIR/triton" XDG_CACHE_HOME="$CACHE_DIR/xdg"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4
-mkdir -p "$CKPT_DIR" "$HF_HOME" "$TORCH_HOME" "$TRITON_CACHE_DIR" "$XDG_CACHE_HOME" "$TMPDIR"
+mkdir -p "$CKPT_DIR" "$HF_HOME" "$TORCH_HOME" "$TRITON_CACHE_DIR" "$XDG_CACHE_HOME"
 LOG_FILE="$CKPT_DIR/run_stage0_sam_v2.log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
@@ -35,14 +35,17 @@ if ! [[ "$NGPUS" =~ ^[1-9][0-9]*$ && "$GLOBAL_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]] ||
     exit 1
 fi
 TRAIN_BATCH_SIZE=$((GLOBAL_BATCH_SIZE / NGPUS))
-export NGPUS EPOCHS=20
+export NGPUS EPOCHS="${FRAGLLM_EPOCHS:-10}"
 echo "Stage 0 python=$PY gpus=$NGPUS batch_per_gpu=$TRAIN_BATCH_SIZE output=$CKPT_DIR"
 
 # Forward TERM/INT to the supervisor and wait for tee to flush the final marker before exiting.
 "$PY" - "$PY" -u -m torch.distributed.run --standalone --nproc_per_node="$NGPUS" \
     scripts/train_stage0_proteinsam_v2.py --data-dir "$DATA_DIR" --feature-store "$FEATURE_STORE" \
-    --prompt-store "$PROMPT_STORE" --output-dir "$CKPT_DIR" --epochs "$EPOCHS" --warmup-steps 500 \
-    --max-seq-len 2048 --batch-size "$TRAIN_BATCH_SIZE" --lr 5e-5 --workers 4 --seed 42 \
+    --prompt-store "$PROMPT_STORE" --output-dir "$CKPT_DIR" --epochs "$EPOCHS" \
+    --warmup-steps "${FRAGLLM_WARMUP_STEPS:-1000}" --lr "${FRAGLLM_LR:-2e-5}" \
+    --weight-decay "${FRAGLLM_WEIGHT_DECAY:-0.01}" --beta2 "${FRAGLLM_BETA2:-0.98}" \
+    --adam-eps "${FRAGLLM_ADAM_EPS:-1e-6}" \
+    --max-seq-len 2048 --batch-size "$TRAIN_BATCH_SIZE" --workers 4 --seed 42 \
     --null-position-prob 0.20 --point-noise-std 20.0 --save-every-steps 1500 --length-bucket-mult 32 \
     --probe-at-step 2500 --probe-min-prob-std 0.05 --probe-min-short-f1 0.15 --probe-min-disc-f1 0.15 \
     --resume <<'PYTHON' &

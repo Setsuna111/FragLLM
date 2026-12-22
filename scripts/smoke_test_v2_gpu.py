@@ -32,7 +32,7 @@ from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2, decode_masks_
 from scripts.extract_esm2_3b_features import extract, sequences
 from scripts.precompute_qwen_stage0_prompts import precompute, prompt_key
 from scripts.train_stage0_proteinsam_v2 import (Stage0Dataset, collate, update, evaluate,
-                                                combined_f1, lr_factor)
+                                                build_stage0_optimizer, combined_f1, lr_factor)
 from scripts.train_fragllm_v2 import (configure_stage, optimizer_groups, save_trainables,
                                       restore_trainables, backbone)
 from scripts.merge_lora_v2 import merge_model, export_merged, probe
@@ -121,7 +121,7 @@ def stage0(a, work, store, rows):
     positions = batch[-1]
     assert (positions >= 0).any() and (positions == -1).any()
     sam = ProteinSAMV2().to(DEVICE)
-    opt = torch.optim.AdamW(sam.parameters(), lr=5e-5)
+    opt = build_stage0_optimizer(sam, lr=2e-5, weight_decay=0.01, beta2=0.98, adam_eps=1e-6)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: lr_factor(i, 2, 5))
 
     @torch.no_grad()
@@ -175,7 +175,7 @@ def snapshot_tables(model, opt, stage):
     assert sum(p.numel() for p in base.token_tables) == 40960
     trainable = sum(p.numel() for p in params)
     # Qwen3.5-9B with the two-way SAM, plus rank-32 LoRA in Stage 2.
-    assert trainable == {1: 313_699_601, 2: 393_915_665}[stage], trainable
+    assert trainable == {1: 313_712_401, 2: 393_928_465}[stage], trainable
     # Keep the exact pre-step snapshot off GPU, outside the throughput benchmark.
     return trainable, [t.base_weight.detach().to("cpu", copy=True) for t in tables]
 

@@ -62,13 +62,42 @@ def sinusoidal(length, dim, device, dtype):
     return torch.stack((phase.sin(), phase.cos()), -1).flatten(1)[:, :dim].to(dtype)
 
 
+class QKAttention(nn.Module):
+    """Normalize projected queries and keys within each head before the dot product."""
+    def __init__(self, hidden_size, num_heads, dropout):
+        super().__init__()
+        if hidden_size <= 0 or num_heads <= 0 or hidden_size % num_heads:
+            raise ValueError("hidden_size must be a positive multiple of num_heads")
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.dropout = dropout
+        self.q_proj = nn.Linear(hidden_size, hidden_size)
+        self.k_proj = nn.Linear(hidden_size, hidden_size)
+        self.v_proj = nn.Linear(hidden_size, hidden_size)
+        self.q_norm = nn.LayerNorm(self.head_dim)
+        self.k_norm = nn.LayerNorm(self.head_dim)
+        self.out_proj = nn.Linear(hidden_size, hidden_size)
+
+    def forward(self, query, key, value, key_mask=None):
+        heads = (self.num_heads, self.head_dim)
+        q = self.q_proj(query).unflatten(-1, heads).transpose(1, 2)
+        k = self.k_proj(key).unflatten(-1, heads).transpose(1, 2)
+        v = self.v_proj(value).unflatten(-1, heads).transpose(1, 2)
+        # SDPA uses True for keys that participate in attention.
+        attn_mask = None if key_mask is None else key_mask[:, None, None, :]
+        out = F.scaled_dot_product_attention(
+            self.q_norm(q), self.k_norm(k), v, attn_mask=attn_mask,
+            dropout_p=self.dropout if self.training else 0.0)
+        return self.out_proj(out.transpose(1, 2).flatten(2))
+
+
 class TwoWayBlock(nn.Module):
     """Update the prompt from residues, then let each residue attend to prompt and background."""
     def __init__(self, hidden_size, num_heads, intermediate_size, dropout):
         super().__init__()
 
         def attention():
-            return nn.MultiheadAttention(hidden_size, num_heads, dropout=dropout, batch_first=True)
+            return QKAttention(hidden_size, num_heads, dropout)
 
         def ffn():
             return nn.Sequential(nn.Linear(hidden_size, intermediate_size), nn.GELU(),
@@ -92,18 +121,17 @@ class TwoWayBlock(nn.Module):
     def forward(self, x, prompt, valid, keys, bg_token):
         q = self.p2r_norm_q(prompt)
         kv = self.p2r_norm_kv(x)
-        prompt = prompt + self.drop(self.p2r_attn(q, kv, kv, key_padding_mask=~keys,
-                                                  need_weights=False)[0])
+        prompt = prompt + self.drop(self.p2r_attn(q, kv, kv, key_mask=keys))
         prompt = prompt + self.prompt_ffn(self.prompt_ffn_norm(prompt))
 
         bg = bg_token.expand(x.size(0), 1, -1).to(prompt.dtype)
         mem = torch.cat([prompt, bg], dim=1)
         q = self.r2p_norm_q(x)
         kv = self.r2p_norm_kv(mem)
-        x = x + self.drop(self.r2p_attn(q, kv, kv, need_weights=False)[0])
+        x = x + self.drop(self.r2p_attn(q, kv, kv))
 
         h = self.res_self_norm(x)
-        x = x + self.drop(self.res_self_attn(h, h, h, key_padding_mask=~keys, need_weights=False)[0])
+        x = x + self.drop(self.res_self_attn(h, h, h, key_mask=keys))
         x = x + self.res_ffn(self.res_ffn_norm(x))
         return x.masked_fill(~valid[..., None], 0), prompt
 
@@ -124,8 +152,10 @@ class PositionDecoderV2(nn.Module):
 
         self.res_out_norm = nn.LayerNorm(hidden_size)
         self.res_head = head()
+        self.res_feat_norm = nn.LayerNorm(self.head_dim)
         self.prompt_out_norm = nn.LayerNorm(hidden_size)
         self.prompt_head = head()
+        self.prompt_feat_norm = nn.LayerNorm(self.head_dim)
         self.mask_bias = nn.Parameter(torch.zeros(1))
 
     def forward(self, x, prompt, valid):
@@ -136,8 +166,8 @@ class PositionDecoderV2(nn.Module):
         keys[:, 0] |= ~valid.any(1)
         for layer in self.layers:
             x, prompt = layer(x, prompt, valid, keys, self.bg_token)
-        res_feat = self.res_head(self.res_out_norm(x))
-        prompt_feat = self.prompt_head(self.prompt_out_norm(prompt.mean(dim=1)))
+        res_feat = self.res_feat_norm(self.res_head(self.res_out_norm(x)))
+        prompt_feat = self.prompt_feat_norm(self.prompt_head(self.prompt_out_norm(prompt.mean(dim=1))))
         logits = (res_feat.float() * prompt_feat.float()[:, None, :]).sum(-1) / math.sqrt(self.head_dim)
         return (logits + self.mask_bias.float()).masked_fill(~valid, -1e4)
 
