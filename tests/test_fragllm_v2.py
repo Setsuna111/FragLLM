@@ -19,7 +19,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 from dataset.swissprot_v2_dataset import (
     DATA, QWEN, SPECIAL_TOKENS, REJECTION, SwissProtV2Dataset, SwissProtV2Collator, bind_tokens,
-    choose_window, jitter, task_rows, json_lines, weighted_sampler, weight_for, encode)
+    choose_window, jitter, task_rows, json_lines, weighted_sampler, weight_for, encode,
+    LengthBucketSampler)
 from models.esm_feature_store import ESMFeatureStore, ESMFeatureStoreWriter
 from models.hierarchical_fragment_adapter import (HierarchicalFragmentAdapter, normalize_spans,
                                                   SpanAwareBlockCompressor, BlockCompressor,
@@ -30,7 +31,9 @@ from models.protein_qwen35 import (ProteinQwen35ForCausalLM, ProteinQwen35Config
 from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2, decode_masks_to_spans, mask_losses
 from scripts.extract_esm2_3b_features import extract_sequence, window_starts, ESM
 from scripts.train_fragllm_v2 import (configure_stage, optimizer_groups, restore_trainables,
-                                      save_trainables, FragTrainer, TrainingArguments)
+                                      save_trainables, FragTrainer, TrainingArguments,
+                                      compute_eval_save_steps, resolve_resume_checkpoint,
+                                      distributed_world_size, write_stage_summary, audit_stage1)
 from scripts.precompute_qwen_stage0_prompts import prompt_key, prompt_ids, precompute
 from scripts.train_stage0_proteinsam_v2 import (Stage0Dataset, collate, update, evaluate, lr_factor,
                                                 build_stage0_optimizer, combined_f1, save_resume_checkpoint,
@@ -1631,3 +1634,313 @@ def test_smoke_generation_contract_on_cpu(monkeypatch):
             smoke.generation(m, t, examples, max_new_tokens=1)
     finally:
         handle.remove()
+
+
+class BucketRows(torch.utils.data.Dataset):
+    width = 2048
+
+    def __init__(self, n):
+        self.rows = [dict(task="referring", length=20 + i * 137 % 2450,
+                          spans=[(0, 1), (8, 9)] if i % 2 else [(0, 20)]) for i in range(n)]
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, i):
+        return i
+
+
+@pytest.mark.parametrize("balanced", [False, True])
+def test_length_bucket_global_draw_and_tail(balanced):
+    import random
+
+    ds = BucketRows(4219)
+    sampler = LengthBucketSampler(ds.rows, max_seq_len=ds.width, micro_batch=4, world=4,
+                                  grad_accum=4, length_bucket_mult=32, seed=73, balanced_sampling=balanced)
+    initial = list(sampler)
+    sampler.set_epoch(2)
+    actual = list(sampler)
+    assert len(sampler) == len(actual) == len(ds)
+    assert list(sampler) == actual and actual != initial
+    sampler.set_epoch(0)
+    assert list(sampler) == initial
+
+    rng = torch.Generator().manual_seed(75)
+    if balanced:
+        draw = list(weighted_sampler(ds.rows, generator=rng))
+        assert sorted(draw) == sorted(actual)
+        assert .76 < sum(i % 2 for i in actual) / len(ds) < .84
+    else:
+        draw = torch.randperm(len(ds), generator=rng).tolist()
+        assert sorted(actual) == list(range(len(ds)))
+    # Cap lengths before the stable sort. The final 11 indices must stay together
+    # at the end even though the last block also has several full groups.
+    groups = []
+    for start in range(0, len(ds), 2048):
+        block = sorted(draw[start:start + 2048], key=lambda i: min(ds.rows[i]["length"], ds.width))
+        groups.extend(block[j:j + 16] for j in range(0, len(block), 16))
+    tail = groups.pop()
+    assert actual[-11:] == tail
+    random.Random(73 + 2 * 100003 + 7).shuffle(groups)
+    assert [actual[i:i + 16] for i in range(0, len(ds) - 11, 16)] == groups
+
+
+def test_length_bucket_accelerate_shards(tmp_path, monkeypatch):
+    from accelerate.data_loader import BatchSamplerShard
+    from torch.utils.data import BatchSampler
+
+    ds = BucketRows(8197)
+    m, t = tiny()
+    args = TrainingArguments(output_dir=str(tmp_path), use_cpu=True, report_to="none", data_seed=73,
+                             per_device_train_batch_size=4, gradient_accumulation_steps=4)
+    trainer = FragTrainer(model=configure_stage(m, 1), args=args, processing_class=t,
+                          train_dataset=ds, sam_lr=1e-5, length_bucket_mult=0)
+    assert isinstance(trainer._get_train_sampler(), torch.utils.data.RandomSampler)
+    trainer.length_bucket_mult = 32
+    monkeypatch.setattr(TrainingArguments, "world_size", 4)
+    sampler = trainer._get_train_sampler()
+    assert (sampler.step_batch, sampler.mega_size) == (16, 2048)
+    ranks = [list(BatchSamplerShard(BatchSampler(trainer._get_train_sampler(ds), 4, False),
+                                   num_processes=4, process_index=rank)) for rank in range(4)]
+    steps = list(zip(*ranks))
+    flat = [i for step in steps for local in step for i in local]
+    # Only Accelerate pads the last micro-step with the start of the global stream.
+    assert flat == list(sampler) + flat[:11]
+    lengths = torch.tensor([min(r["length"], ds.width) for r in ds.rows])
+
+    def spread(indices):
+        # Compare maximum padded sequence length on each of the four ranks.
+        local = lengths[indices[:8192]].reshape(-1, 4, 4).amax(2)
+        return (local.amax(1) - local.amin(1)).float().mean()
+
+    raw = torch.randperm(len(ds), generator=torch.Generator().manual_seed(73))
+    assert spread(flat) < spread(raw) / 10
+    trainer.balanced_sampling = True
+    assert sorted(trainer._get_train_sampler()) == sorted(weighted_sampler(
+        ds.rows, generator=torch.Generator().manual_seed(73)))
+
+
+def test_eval_save_steps_and_world(monkeypatch):
+    total = math.ceil(720562 / 64)
+    half = compute_eval_save_steps(720562, 4, 4, 4)
+    assert (total, half) == (11259, 5629) and 2 * half <= total
+    assert compute_eval_save_steps(720562, 4, 4, 4, max_steps=7) == 7
+    assert compute_eval_save_steps(1, 4, 4, 4) == 1
+    assert compute_eval_save_steps(65, 4, 4, 4) == 1
+    assert compute_eval_save_steps(256, 4, 4, 4, max_steps=10) == 2
+    for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
+        monkeypatch.setenv(key, "0,1,2,3")
+    assert distributed_world_size() == 1
+    assert "RANK" not in os.environ and "LOCAL_RANK" not in os.environ
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    assert distributed_world_size() == 4 and os.environ["LOCAL_RANK"] == "0"
+
+
+def test_resolve_resume_checkpoint(tmp_path):
+    assert resolve_resume_checkpoint(True, tmp_path / "absent") is None
+    assert resolve_resume_checkpoint(True, tmp_path) is None
+    for step in (9, 12, 21, 25, "30.tmp"):
+        path = tmp_path / f"checkpoint-{step}"
+        path.mkdir()
+        if step != 21:
+            (path / "trainer_state.json").touch()
+        if step != 25:
+            (path / "non_lora_trainables.pt").touch()
+    assert resolve_resume_checkpoint(False, tmp_path) is None
+    assert resolve_resume_checkpoint(None, tmp_path) is None
+    assert resolve_resume_checkpoint(True, tmp_path) == str(tmp_path / "checkpoint-12")
+    path = tmp_path / "checkpoint-9"
+    assert resolve_resume_checkpoint(str(path / ".." / path.name), tmp_path) == str(path)
+    for step in (21, 25, 99):
+        with pytest.raises(ValueError, match="trainer_state.json and non_lora_trainables.pt"):
+            resolve_resume_checkpoint(str(tmp_path / f"checkpoint-{step}"), tmp_path)
+
+
+def test_stage1_cli_cold_start_and_bucket_validation(tmp_path, monkeypatch, capsys):
+    from scripts import train_fragllm_v2 as train
+
+    argv = ["train", "--output-dir", str(tmp_path), "--feature-store", "unused", "--resume"]
+    for stage in (1, 2):
+        monkeypatch.setattr(sys, "argv", argv + ["--stage", str(stage)])
+        with pytest.raises(SystemExit) as exc:
+            train.main()
+        assert exc.value.code == 2 and f"--stage{stage - 1}" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", argv + ["--stage", "1", "--length-bucket-mult", "-1"])
+    with pytest.raises(SystemExit) as exc:
+        train.main()
+    assert exc.value.code == 2 and "--length-bucket-mult" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="length_bucket_mult"):
+        FragTrainer(sam_lr=1e-5, length_bucket_mult=-1)
+
+
+def test_bucket_mid_epoch_resume_with_batch_sampler_shard(tmp_path, monkeypatch):
+    from accelerate.data_loader import prepare_data_loader
+    from torch.utils.data import DataLoader
+
+    # Run one simulated rank, including Trainer's real skip_first_batches wrapper.
+    ds = BucketRows(24)
+    m, t = tiny()
+    args = TrainingArguments(output_dir=str(tmp_path), use_cpu=True, report_to="none",
+                             max_steps=6, per_device_train_batch_size=1, gradient_accumulation_steps=2,
+                             save_steps=4, remove_unused_columns=False, label_names=["labels"])
+    seen = []
+    sample = batch()
+
+    def collate_indices(indices):
+        return dict(sample, window_start=torch.tensor(indices))
+
+    def record(mod, inputs, kwargs):
+        seen.extend(kwargs["window_start"].tolist())
+
+    def make_trainer():
+        trainer = FragTrainer(model=configure_stage(m, 1), args=args, sam_lr=1e-5, processing_class=t,
+                              train_dataset=ds, data_collator=collate_indices, length_bucket_mult=2)
+        with monkeypatch.context() as patch:
+            patch.setattr(TrainingArguments, "world_size", 4)
+            sampler = trainer._get_train_sampler()
+        loader = prepare_data_loader(DataLoader(ds, batch_size=1, sampler=sampler, collate_fn=collate_indices),
+                                     num_processes=4, process_index=2)
+        monkeypatch.setattr(trainer, "get_train_dataloader", lambda: loader)
+        return trainer
+
+    handle = m.register_forward_pre_hook(record, with_kwargs=True)
+    try:
+        make_trainer().train()
+        reference = seen.copy()
+        assert len(reference) == 12
+        seen.clear()
+        resumed = make_trainer()
+        resumed.train(resume_from_checkpoint=resolve_resume_checkpoint(str(tmp_path / "checkpoint-4"), tmp_path))
+        assert resumed.state.global_step == 6
+        assert seen == reference[8:]
+    finally:
+        handle.remove()
+
+
+def test_stage1_component_logs_optimizer_and_summary(tmp_path, capsys, monkeypatch):
+    m, t = tiny()
+    args = TrainingArguments(output_dir=str(tmp_path), use_cpu=True, report_to="none",
+                             per_device_train_batch_size=1, per_device_eval_batch_size=1,
+                             gradient_accumulation_steps=2, num_train_epochs=1, logging_steps=2,
+                             save_steps=2, eval_strategy="steps", eval_steps=2, label_names=["labels"],
+                             remove_unused_columns=False, prediction_loss_only=True,
+                             load_best_model_at_end=True, metric_for_best_model="eval_loss")
+    trainer = FragTrainer(model=configure_stage(m, 1), args=args, sam_lr=1e-5, processing_class=t,
+                          data_collator=lambda items: items[0],
+                          train_dataset=[batch() for _ in range(8)], eval_dataset=[batch() for _ in range(3)])
+    optimizer = trainer.create_optimizer()
+    assert isinstance(optimizer, torch.optim.AdamW)
+    assert [g["lr"] for g in optimizer.param_groups] == [args.learning_rate, 1e-5, args.learning_rate]
+    assert all(g["betas"] == (.9, .98) and g["eps"] == 1e-6 and g["foreach"] is False
+               for g in optimizer.param_groups)
+    loss, out = trainer.compute_loss(m, batch(), return_outputs=True, num_items_in_batch=2)
+    assert loss is out.loss and loss.requires_grad
+    assert torch.is_tensor(trainer.compute_loss(m, batch()))
+
+    train, val = [], []
+    def record(mod, inputs, out):
+        target = train if mod.training else val
+        target.append((out.ce_loss.item(), out.position_loss.item()))
+    handle = m.register_forward_hook(record)
+    try:
+        result = trainer.train()
+    finally:
+        handle.remove()
+    assert len(train) == 8 and len(val) == 6
+    for observations, width, prefix in ((train, 4, ""), (val, 3, "eval_")):
+        logs = [r for r in trainer.state.log_history if prefix + "loss" in r]
+        assert [r["step"] for r in logs] == [2, 4]
+        for j, entry in enumerate(logs):
+            interval = observations[j * width:(j + 1) * width]
+            for k, key in enumerate(("ce_loss", "position_loss")):
+                assert entry[prefix + key] == pytest.approx(sum(x[k] for x in interval) / width)
+    check = trainer.evaluate(metric_key_prefix="check")
+    assert check["check_loss"] == pytest.approx(check["check_ce_loss"] + 5 * check["check_position_loss"])
+
+    trainer.save_model()
+    # Force the earlier point to be best to catch accidentally copying the last log entry.
+    trainer.state.best_model_checkpoint = str(tmp_path / "checkpoint-2")
+    trainer.state.best_metric = logs[0]["eval_loss"]
+    summary_path = tmp_path / "stage1_summary.json"
+    with monkeypatch.context() as patch:
+        patch.setattr(trainer, "is_world_process_zero", lambda: False)
+        write_stage_summary(trainer, 1, result.metrics)
+        assert not summary_path.exists()
+    write_stage_summary(trainer, 1, result.metrics)
+    summary = json.loads(summary_path.read_text())
+    assert summary["global_step"] == 4 and summary["stage"] == 1
+    assert summary["trainable_params"] == sum(p.numel() for p in m.parameters() if p.requires_grad)
+    assert [r["step"] for r in summary["eval_history"]] == [2, 4]
+    for key in ("eval_loss", "eval_ce_loss", "eval_position_loss"):
+        assert summary[key] == logs[0][key] == summary["eval_history"][0][key]
+    assert summary["train_loss"] == result.training_loss
+    assert "STAGE1_SUMMARY" in capsys.readouterr().out
+    trainer.state.log_history.clear()
+    trainer.state.best_model_checkpoint = trainer.state.best_metric = None
+    write_stage_summary(trainer, 1, result.metrics)
+    empty = json.loads(summary_path.read_text())
+    assert not empty["eval_history"]
+    assert all(empty[k] is None for k in ("eval_loss", "eval_ce_loss", "eval_position_loss"))
+
+
+def test_stage1_offline_audit(tmp_path):
+    m, t = tiny()
+    configure_stage(m, 1)
+    count = sum(p.numel() for p in m.parameters() if p.requires_grad)
+    save_trainables(m, t, tmp_path)
+    weights = tmp_path / "non_lora_trainables.pt"
+    summary_path = tmp_path / "stage1_summary.json"
+    summary = dict(stage=1, global_step=2, best_model_checkpoint="checkpoint-1", trainable_params=count,
+                   eval_loss=2., eval_ce_loss=1., eval_position_loss=.2)
+    summary_path.write_text(json.dumps(summary))
+    assert audit_stage1(tmp_path, count) == summary
+    with pytest.raises(ValueError, match="summary"):
+        audit_stage1(tmp_path)
+    summary_path.write_text(json.dumps(dict(summary, trainable_params=count + 1)))
+    with pytest.raises(ValueError, match="trainable parameters"):
+        audit_stage1(tmp_path, count + 1)
+    summary_path.write_text(json.dumps(dict(summary, eval_position_loss=None)))
+    with pytest.raises(ValueError, match="eval_position_loss"):
+        audit_stage1(tmp_path, count)
+    summary_path.write_text(json.dumps(summary))
+
+    state = m.extract_non_lora_state_dict()
+    for prefix in (*m.extra_modules, "embed_tokens", "lm_head"):
+        missing = next(k for k in state if k.startswith(prefix + "."))
+        torch.save({k: v for k, v in state.items() if k != missing}, weights)
+        with pytest.raises(ValueError, match="missing Stage 1 keys"):
+            audit_stage1(tmp_path, count)
+    torch.save({**state, "embed_tokens.new_rows": state["embed_tokens.new_rows"].T}, weights)
+    with pytest.raises(ValueError, match="Invalid tensor"):
+        audit_stage1(tmp_path, count)
+    state["lm_head.new_rows"][0, 0] = torch.nan
+    torch.save(state, weights)
+    with pytest.raises(ValueError, match="Non-finite"):
+        audit_stage1(tmp_path, count)
+    (tmp_path / "tokenizer.json").unlink()
+    with pytest.raises(ValueError, match="tokenizer.json"):
+        audit_stage1(tmp_path, count)
+
+
+def test_stage1_9b_export_schema(tok, tmp_path):
+    # Exercise the production parameter budget and real tokenizer with just one
+    # shared CPU scalar for the module weights and a metadata-only backbone.
+    with torch.device("meta"):
+        model = ProteinQwen35ForCausalLM(ProteinQwen35Config(**text_config(QWEN)))
+    model.bind_special_tokens(tok)
+    zero = torch.zeros((), dtype=torch.bfloat16)
+    for name in model.extra_modules:
+        module = getattr(model, name)
+        assert module.state_dict().keys() == dict(module.named_parameters()).keys()
+        module.load_state_dict({k: zero.expand(p.shape) for k, p in module.named_parameters()}, assign=True)
+    for layer in (model.model.embed_tokens, model.lm_head):
+        layer.extra_weight = torch.nn.Parameter(zero.expand(layer.extra_weight.shape))
+    configure_stage(model, 1)
+    count = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    assert count == 313_712_401 and model.config.orig_vocab_size == 248_320
+    save_trainables(model, tok, tmp_path)
+    summary = dict(stage=1, global_step=2, best_model_checkpoint="checkpoint-1", trainable_params=count,
+                   eval_loss=2., eval_ce_loss=1., eval_position_loss=.2)
+    (tmp_path / "stage1_summary.json").write_text(json.dumps(summary))
+    assert audit_stage1(tmp_path) == summary

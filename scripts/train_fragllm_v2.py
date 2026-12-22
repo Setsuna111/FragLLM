@@ -1,8 +1,10 @@
 """Stage 1 alignment and Stage 2 LoRA SFT. Launch with torchrun for ZeRO-2."""
 import argparse
+import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 
 import torch
@@ -14,12 +16,51 @@ from safetensors.torch import load_file
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 from dataset.swissprot_v2_dataset import (DATA, QWEN, default_data_dir, default_qwen_path,
-                                         SwissProtV2Dataset, SwissProtV2Collator, weighted_sampler)
-from models.protein_qwen35 import ProteinQwen35ForCausalLM
+                                         SwissProtV2Dataset, SwissProtV2Collator, weighted_sampler,
+                                         LengthBucketSampler, SPECIAL_TOKENS)
+from models.esm_feature_store import _publish
+from models.protein_qwen35 import ProteinQwen35Config, ProteinQwen35ForCausalLM
 from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2
 
 LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z",
                 "out_proj", "gate_proj", "up_proj", "down_proj")
+
+
+def distributed_world_size():
+    # Accelerate also parses LOCAL_RANK during initialization, even on a single node.
+    for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
+        value = os.environ.get(key, "")
+        if not (value.isascii() and value.isdigit()):
+            os.environ.pop(key, None)
+    return max(1, int(os.environ.get("WORLD_SIZE", "1")))
+
+
+def compute_eval_save_steps(dataset_len, batch_size, grad_accum, world, max_steps=-1):
+    total_steps = math.ceil(dataset_len / (batch_size * grad_accum * world))
+    half = max(1, total_steps // 2)
+    return min(half, max_steps) if max_steps > 0 else half
+
+
+def resolve_resume_checkpoint(resume_arg, output_dir):
+    if resume_arg is None or resume_arg is False:
+        return None
+
+    def complete(path):
+        return (path.is_dir() and (path / "trainer_state.json").is_file()
+                and (path / "non_lora_trainables.pt").is_file())
+
+    if resume_arg is not True:
+        path = Path(resume_arg).expanduser().resolve()
+        if not complete(path):
+            raise ValueError(f"Invalid checkpoint {path}: expected trainer_state.json and non_lora_trainables.pt")
+        return str(path)
+
+    latest, step = None, -1
+    for path in Path(output_dir).expanduser().glob("checkpoint-*"):
+        match = re.fullmatch(r"checkpoint-([0-9]+)", path.name)
+        if match and int(match[1]) > step and complete(path):
+            latest, step = str(path.resolve()), int(match[1])
+    return latest
 
 
 def backbone(model):
@@ -85,25 +126,91 @@ def restore_trainables(model, directory):
 
 class FragTrainer(Trainer):
     """Trainer keeps optimizer/RNG/scheduler or DeepSpeed checkpoints separately."""
-    def __init__(self, *args, sam_lr, balanced_sampling=False, **kwargs):
+    def __init__(self, *args, sam_lr, balanced_sampling=False, length_bucket_mult=0, **kwargs):
+        if length_bucket_mult < 0:
+            raise ValueError("length_bucket_mult must be non-negative")
         super().__init__(*args, **kwargs)
         self.sam_lr = sam_lr
         self.balanced_sampling = balanced_sampling
+        self.length_bucket_mult = length_bucket_mult
         self.model_accepts_loss_kwargs = False
+        self._train_parts = torch.zeros(3, device=self.args.device, dtype=torch.float64)
+        self._eval_parts = None
+        self._pending_parts = {}
 
     def _get_train_sampler(self, train_dataset=None):
-        if not self.balanced_sampling:
+        if not self.length_bucket_mult and not self.balanced_sampling:
             return super()._get_train_sampler(train_dataset)
         train = self.train_dataset if train_dataset is None else train_dataset
         # Each rank draws the same global stream. Accelerate shards its batches
         # once, so do not also wrap this in DistributedSampler or offset by rank.
         seed = self.args.data_seed if self.args.data_seed is not None else self.args.seed
+        if self.length_bucket_mult:
+            return LengthBucketSampler(
+                train.rows, max_seq_len=train.width, micro_batch=self.args.per_device_train_batch_size,
+                world=self.args.world_size, grad_accum=self.args.gradient_accumulation_steps,
+                length_bucket_mult=self.length_bucket_mult, seed=seed, balanced_sampling=self.balanced_sampling)
         return weighted_sampler(train.rows, generator=torch.Generator().manual_seed(seed))
+
+    def _run_epoch(self, model, epoch, train_dataloader, **kwargs):
+        # Accelerate 1.16 cannot forward set_epoch through both SkipBatchSampler
+        # and BatchSamplerShard. Set it before Trainer wraps the resumed loader.
+        if kwargs.get("steps_trained_in_current_epoch") and hasattr(train_dataloader, "set_epoch"):
+            train_dataloader.set_epoch(epoch)
+        return super()._run_epoch(model, epoch, train_dataloader, **kwargs)
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        loss, outputs = super().compute_loss(model, inputs, return_outputs=True,
+                                             num_items_in_batch=num_items_in_batch)
+        parts = self._eval_parts if self._eval_parts is not None else self._train_parts
+        if ((self.is_in_train or self._eval_parts is not None) and isinstance(outputs, dict)
+                and "ce_loss" in outputs and "position_loss" in outputs):
+            parts[0] += outputs["ce_loss"].detach()
+            parts[1] += outputs["position_loss"].detach()
+            parts[2] += 1
+        return (loss, outputs) if return_outputs else loss
+
+    @staticmethod
+    def _component_means(parts, prefix=""):
+        # Reduce sums and micro-step count together, including ranks with no observations.
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(parts)
+        ce, position, count = parts.tolist()
+        if not count:
+            return {}
+        return {prefix + "ce_loss": ce / count, prefix + "position_loss": position / count}
+
+    def _maybe_log_save_evaluate(self, *args, **kwargs):
+        # Same all-rank condition as Trainer's nested_gather of the total loss.
+        if self.control.should_log and self.state.global_step > self._globalstep_last_logged:
+            self._pending_parts = self._component_means(self._train_parts)
+            self._train_parts.zero_()
+        return super()._maybe_log_save_evaluate(*args, **kwargs)
+
+    def log(self, logs, start_time=None):
+        if "loss" in logs:
+            logs.update(self._pending_parts)
+            self._pending_parts = {}
+        if "train_loss" in logs:
+            self._train_parts.zero_()  # Discard a partial logging interval before a second train() call.
+        super().log(logs, start_time)
+
+    def evaluation_loop(self, dataloader, description, prediction_loss_only=None, ignore_keys=None,
+                        metric_key_prefix="eval"):
+        self._eval_parts = torch.zeros_like(self._train_parts)
+        try:
+            output = super().evaluation_loop(dataloader, description, prediction_loss_only,
+                                             ignore_keys, metric_key_prefix)
+            output.metrics.update(self._component_means(self._eval_parts, metric_key_prefix + "_"))
+            return output
+        finally:
+            self._eval_parts = None
 
     def create_optimizer(self, model=None):
         if self.optimizer is None:
             groups = optimizer_groups(self.model, self.args.learning_rate, self.sam_lr)
-            self.optimizer = torch.optim.AdamW(groups, lr=self.args.learning_rate, foreach=False)
+            self.optimizer = torch.optim.AdamW(groups, lr=self.args.learning_rate,
+                                               betas=(0.9, 0.98), eps=1e-6, foreach=False)
         return self.optimizer
 
     def _save(self, output_dir=None, state_dict=None):
@@ -115,6 +222,77 @@ class FragTrainer(Trainer):
 
     def _load_best_model(self):
         restore_trainables(self.model, self.state.best_model_checkpoint)
+
+
+EVAL_LOSSES = ("eval_loss", "eval_ce_loss", "eval_position_loss")
+
+
+def write_stage_summary(trainer, stage, metrics):
+    if not trainer.is_world_process_zero():
+        return
+    state = trainer.state
+    history = [{k: entry.get(k) for k in ("step", "epoch", *EVAL_LOSSES)}
+               for entry in state.log_history if "eval_loss" in entry]
+    checkpoint = state.best_model_checkpoint
+    best = next((r for r in reversed(history)
+                 if checkpoint and Path(checkpoint).name == f"checkpoint-{r['step']}"), {})
+    count = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
+    summary = dict(stage=stage, global_step=state.global_step, best_model_checkpoint=checkpoint,
+                   best_metric=state.best_metric, eval_history=history, trainable_params=count,
+                   train_runtime=metrics["train_runtime"], train_loss=metrics["train_loss"])
+    summary.update({k: best.get(k) for k in EVAL_LOSSES})
+    _publish(Path(trainer.args.output_dir) / f"stage{stage}_summary.json", summary)
+    print(f"STAGE{stage}_SUMMARY global_step={state.global_step} trainable_params={count}")
+    for entry in history:
+        print(" ".join(f"{k}={v}" for k, v in entry.items()))
+    print(f"best_model_checkpoint={checkpoint} best_metric={state.best_metric}", flush=True)
+
+
+def audit_stage1(directory, expected_params=313_712_401):
+    """Check the exact export schema on CPU without materializing the Qwen weights."""
+    root = Path(directory)
+    for name in ("config.json", "tokenizer_config.json", "tokenizer.json", "chat_template.jinja",
+                 "stage1_summary.json", "non_lora_trainables.pt"):
+        if not (root / name).is_file() or not (root / name).stat().st_size:
+            raise ValueError(f"Missing or empty export file: {name}")
+    summary = json.loads((root / "stage1_summary.json").read_bytes())
+    step, best = summary.get("global_step"), summary.get("best_model_checkpoint")
+    if (summary.get("stage") != 1 or type(step) is not int or step <= 0
+            or not isinstance(best, str) or not best.strip() or summary.get("trainable_params") != expected_params):
+        raise ValueError("Invalid Stage 1 summary")
+    for key in EVAL_LOSSES:
+        value = summary.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Invalid {key}: {value}")
+
+    cfg = ProteinQwen35Config.from_pretrained(root, local_files_only=True)
+    tok = AutoTokenizer.from_pretrained(root, local_files_only=True)
+    ids = list(range(cfg.orig_vocab_size, cfg.orig_vocab_size + 5))
+    if (len(tok) != cfg.vocab_size or cfg.vocab_size != ids[-1] + 1
+            or tok.convert_tokens_to_ids(SPECIAL_TOKENS) != ids
+            or [getattr(cfg, token.strip("<>") + "_id", None) for token in SPECIAL_TOKENS] != ids):
+        raise ValueError("Stage 1 tokenizer/config mismatch")
+    with torch.device("meta"):
+        model = ProteinQwen35ForCausalLM(cfg)
+    expected = {f"{name}.{key}": p.shape for name in model.extra_modules
+                for key, p in getattr(model, name).named_parameters()}
+    for name in ("embed_tokens.new_rows", "lm_head.new_rows"):
+        expected[name] = (5, cfg.hidden_size)
+
+    state = torch.load(root / "non_lora_trainables.pt", map_location="cpu", weights_only=True)
+    if state.keys() != expected.keys():
+        raise ValueError(f"Unexpected or missing Stage 1 keys: {sorted(state.keys() ^ expected.keys())}")
+    count = 0
+    for key, shape in expected.items():
+        value = state[key]
+        if not torch.is_tensor(value) or value.shape != shape or not value.is_floating_point():
+            raise ValueError(f"Invalid tensor: {key}, expected shape {shape}")
+        if not torch.isfinite(value).all():
+            raise ValueError(f"Non-finite tensor: {key}")
+        count += value.numel()
+    if count != expected_params:
+        raise ValueError(f"Stage 1 trainable parameters: {count}, expected {expected_params}")
+    return summary
 
 
 def main():
@@ -132,6 +310,7 @@ def main():
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--sam-lr", type=float)
+    p.add_argument("--length-bucket-mult", type=int, default=32, help="global batches per bucket (0 disables)")
     p.add_argument("--balanced-sampling", action="store_true",
                    help="upweight short and discontinuous sites in training (with replacement)")
     p.add_argument("--patience", type=int, default=2)
@@ -142,12 +321,16 @@ def main():
     p.add_argument("--local_rank", "--local-rank", type=int, default=-1)
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
-    if not a.resume and not (a.stage0 if a.stage == 1 else a.stage1):
-        p.error("provide --stage0 for stage 1, --stage1 for stage 2, or --resume")
+    if a.length_bucket_mult < 0:
+        p.error("--length-bucket-mult must be non-negative")
+    world = distributed_world_size()
+    resume_ckpt = resolve_resume_checkpoint(a.resume, a.output_dir)
+    if resume_ckpt is None and not (a.stage0 if a.stage == 1 else a.stage1):
+        p.error(f"no valid checkpoint: provide --stage{a.stage - 1} to initialize stage {a.stage}")
     set_seed(a.seed)
     tok = AutoTokenizer.from_pretrained(a.model_path, local_files_only=True)
     model = ProteinQwen35ForCausalLM.from_qwen35_pretrained(a.model_path, tok)
-    if not a.resume:
+    if resume_ckpt is None:
         if a.stage == 1:
             model.protein_sam.load_state_dict(ProteinSAMV2.load_model(a.stage0).state_dict())
         else:
@@ -155,10 +338,7 @@ def main():
     model = configure_stage(model, a.stage)
     train, val = [SwissProtV2Dataset(tok, split, a.data_dir, a.feature_store, max_seq_len=a.max_seq_len)
                   for split in ("train", "val")]
-    world = int(os.getenv("WORLD_SIZE", 1))
-    half = math.ceil(len(train) / (2 * a.batch_size * a.grad_accum * world))
-    if a.max_steps > 0:
-        half = min(half, a.max_steps)
+    half = compute_eval_save_steps(len(train), a.batch_size, a.grad_accum, world, a.max_steps)
     args = TrainingArguments(
         output_dir=a.output_dir, num_train_epochs=1 if a.stage == 1 else 3, max_steps=a.max_steps,
         per_device_train_batch_size=a.batch_size, per_device_eval_batch_size=a.batch_size,
@@ -172,11 +352,13 @@ def main():
         save_total_limit=3, logging_steps=10, report_to="none", local_rank=a.local_rank,
         deepspeed=None if a.deepspeed.lower() == "none" else a.deepspeed)
     trainer = FragTrainer(model=model, args=args, processing_class=tok, balanced_sampling=a.balanced_sampling,
+                          length_bucket_mult=a.length_bucket_mult,
                           train_dataset=train, eval_dataset=val, data_collator=SwissProtV2Collator(tok),
                           sam_lr=a.sam_lr if a.sam_lr is not None else (1e-5 if a.stage == 1 else a.lr),
                           callbacks=[EarlyStoppingCallback(early_stopping_patience=a.patience)])
-    trainer.train(resume_from_checkpoint=a.resume)
+    result = trainer.train(resume_from_checkpoint=resume_ckpt)
     trainer.save_model(a.output_dir)
+    write_stage_summary(trainer, a.stage, result.metrics)
 
 
 if __name__ == "__main__":

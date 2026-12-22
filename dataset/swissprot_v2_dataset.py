@@ -8,7 +8,7 @@ import warnings
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
-from torch.utils.data import Dataset, WeightedRandomSampler
+from torch.utils.data import Dataset, Sampler, WeightedRandomSampler
 
 from models.esm_feature_store import ESMFeatureStore
 
@@ -105,11 +105,53 @@ class _EpochWeightedSampler(WeightedRandomSampler):
             self.generator.manual_seed(self.seed + epoch)
 
 
+def _sampling_weights(rows):
+    return [max(map(weight_for, targets(r)), default=1.) for r in rows]
+
+
 def weighted_sampler(rows, generator=None):
-    weights = [max(map(weight_for, targets(r)), default=1.) for r in rows]
+    weights = _sampling_weights(rows)
     sampler = _EpochWeightedSampler(weights, len(weights), replacement=True, generator=generator)
     sampler.seed = generator.initial_seed() if generator is not None else torch.initial_seed()
     return sampler
+
+
+class LengthBucketSampler(Sampler[int]):
+    """One global draw per epoch. Accelerate alone distributes its micro-batches."""
+    def __init__(self, rows, *, max_seq_len, micro_batch, world, grad_accum,
+                 length_bucket_mult, seed, balanced_sampling=False):
+        if length_bucket_mult <= 0:
+            raise ValueError("length_bucket_mult must be positive for bucketing")
+        self.lengths = [min(max_seq_len, r["length"]) for r in rows]
+        self.weights = torch.tensor(_sampling_weights(rows), dtype=torch.double) if balanced_sampling else None
+        self.step_batch = micro_batch * world
+        self.mega_size = self.step_batch * grad_accum * length_bucket_mult
+        self.seed, self.epoch = seed, 0
+
+    def __len__(self):
+        return len(self.lengths)
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __iter__(self):
+        rng = torch.Generator().manual_seed(self.seed + self.epoch)
+        if self.weights is None:
+            draw = torch.randperm(len(self), generator=rng).tolist()
+        else:
+            draw = torch.multinomial(self.weights, len(self), replacement=True, generator=rng).tolist()
+
+        groups = []
+        for start in range(0, len(draw), self.mega_size):
+            block = sorted(draw[start:start + self.mega_size], key=self.lengths.__getitem__)
+            groups.extend(block[i:i + self.step_batch] for i in range(0, len(block), self.step_batch))
+        # Only the last block can have a short group. Shuffling it into the
+        # middle would shift all subsequent rank boundaries.
+        tail = groups.pop() if len(draw) % self.step_batch else []
+        random.Random(self.seed + self.epoch * 100003 + 7).shuffle(groups)
+        for group in groups:
+            yield from group
+        yield from tail
 
 
 def choose_window(row, width, train):
