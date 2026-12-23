@@ -2211,12 +2211,12 @@ def test_diag_run_diagnostics(tmp_path, capsys, monkeypatch):
     def check_generation(self, tok, **kw):
         assert self.config.use_cache and kw["use_cache"] and kw["do_sample"] is False
         assert "labels" not in kw and "target_masks" not in kw
-        assert kw["input_ids"].shape[0] == 4 and torch.is_inference_mode_enabled()
+        assert kw["input_ids"].shape[0] == 4 and not torch.is_grad_enabled()
         calls.append(kw["max_new_tokens"])
         return generate(self, tok, **kw)
 
     def check_forward(model, batch):
-        assert not model.config.use_cache and torch.is_inference_mode_enabled()
+        assert not model.config.use_cache and not torch.is_grad_enabled()
         forwards.append(batch)
         return forward(model, batch)
 

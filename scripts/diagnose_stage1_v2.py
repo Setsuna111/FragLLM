@@ -1,7 +1,7 @@
 """Read-only Stage 1 audit and paired interventions on Swiss-Prot val."""
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+import time
 from copy import copy
 from itertools import groupby, zip_longest
 import json
@@ -340,7 +340,7 @@ def shifted_ref(spans, length, rng):
     return sorted(result) if result else None
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def diagnostic_forward(model, batch):
     """Same causal shift and SAM prompts as ProteinQwen35ForCausalLM.forward."""
     features, valid = batch["protein_features"], batch["protein_attention_mask"]
@@ -477,28 +477,29 @@ def teacher_forced(model, tok, ds, plan, rng, batch_size, device):
     model.config.use_cache = False
     ids = answer_ids(tok)
     records = []
-    batches = prepared_batches(tok, ds, plan, rng, batch_size)
-    # One CPU reader overlaps feature I/O with inference. Only the reader draws
-    # from rng and accesses the store, preserving ordering and bounded memory.
-    with ThreadPoolExecutor(max_workers=1) as reader:
-        future = reader.submit(next, batches, None)
-        while (prepared := future.result()) is not None:
-            future = reader.submit(next, batches, None)
-            rows, cpu_batch, wrong = prepared
-            batch = to_device(cpu_batch, device)
-            record_result(diagnostic_forward(model, batch), rows, "real", ids)
-            assert wrong.shape == batch["protein_features"].shape
-            record_result(diagnostic_forward(model, dict(batch, protein_features=wrong.to(device))),
-                          rows, "wrong_protein", ids)
-            indices = [i for i, r in enumerate(rows) if "shifted_ref_spans" in r]
-            if indices:
-                # Preserve even the original batch's padding and coordinates.
-                subset = [rows[i] for i in indices]
-                shifted = {k: v[indices] if torch.is_tensor(v) else [v[i] for i in indices]
-                           for k, v in batch.items()}
-                shifted["position_refs"] = [r["shifted_ref_spans"] for r in subset]
-                record_result(diagnostic_forward(model, shifted), subset, "shifted_ref", ids)
-            records.extend(rows)
+    total_batches = sum((len(list(g)) + batch_size - 1) // batch_size
+                        for _, g in groupby(plan, key=lambda p: p[0]))
+    t0 = time.monotonic()
+    for b_idx, (rows, cpu_batch, wrong) in enumerate(prepared_batches(tok, ds, plan, rng, batch_size), 1):
+        batch = to_device(cpu_batch, device)
+        record_result(diagnostic_forward(model, batch), rows, "real", ids)
+        assert wrong.shape == batch["protein_features"].shape
+        record_result(diagnostic_forward(model, dict(batch, protein_features=wrong.to(device))),
+                      rows, "wrong_protein", ids)
+        indices = [i for i, r in enumerate(rows) if "shifted_ref_spans" in r]
+        if indices:
+            # Preserve even the original batch's padding and coordinates.
+            subset = [rows[i] for i in indices]
+            shifted = {k: v[indices] if torch.is_tensor(v) else [v[i] for i in indices]
+                       for k, v in batch.items()}
+            shifted["position_refs"] = [r["shifted_ref_spans"] for r in subset]
+            record_result(diagnostic_forward(model, shifted), subset, "shifted_ref", ids)
+        records.extend(rows)
+        if b_idx in (1, 5, total_batches) or b_idx % 25 == 0:
+            elapsed = time.monotonic() - t0
+            print(f"[DIAG] teacher_forced {b_idx}/{total_batches} task={rows[0]['task']} "
+                  f"max_w={max(r['width'] for r in rows)} elapsed={elapsed:.1f}s "
+                  f"({elapsed / b_idx:.2f}s/batch)", flush=True)
     return records
 
 
@@ -613,11 +614,14 @@ def free_generation(model, tok, ds, plan, device):
     results = []
     for limit, group in groupby(plan, key=lambda x: x[3]):
         chunk = list(group)
+        tg = time.monotonic()
+        print(f"[DIAG] free_gen start tasks={[c[0] for c in chunk]} max_new_tokens={limit}", flush=True)
         samples = [ds[i] for _, _, i, _ in chunk]
         batch = to_device(collate(samples), device)
         assert "labels" not in batch and "target_masks" not in batch
         output = model.generate_with_grounding(tok, **batch, use_cache=True, do_sample=False,
                                                max_new_tokens=limit)
+        print(f"[DIAG] free_gen done max_new_tokens={limit} elapsed={time.monotonic() - tg:.1f}s", flush=True)
         for (task, g, i, _), s, text, masks in zip(chunk, samples, output["generated_texts"],
                                                  output["per_sample_masks"], strict=True):
             info = describe(ds, i, s, task, g)
@@ -722,16 +726,22 @@ def run_diagnostics(args, *, quotas=QUOTAS, generation=GENERATION):
             (root / name).resolve() for root in (args.stage1, args.model_path)
             for name in ("config.json", "stage1_summary.json", "tokenizer.json", "tokenizer_config.json")}:
         raise ValueError("expected a separate diagnostics JSON path")
+    t0 = time.monotonic()
     curve = training_curve(args.stage1 / "run_stage1_align_v2.log")
+    print(f"[DIAG] training_curve parsed records={len(curve['records'])} elapsed={time.monotonic()-t0:.1f}s", flush=True)
     tok = AutoTokenizer.from_pretrained(args.model_path, local_files_only=True)
     model = ProteinQwen35ForCausalLM.from_qwen35_pretrained(args.model_path, tok)
     restore_trainables(model, args.stage1)
+    print(f"[DIAG] model loaded & restored elapsed={time.monotonic()-t0:.1f}s", flush=True)
     weights = audit_weights(model, args.stage0, args.stage1)
+    print(f"[DIAG] weights audited elapsed={time.monotonic()-t0:.1f}s", flush=True)
     ds = validation_data(tok, args.data_dir, args.feature_store, args.max_seq_len)
     try:
         plan, examples = sample_plan(ds, rng, quotas, generation)
+        print(f"[DIAG] val ready plan={len(plan)} examples={len(examples)} elapsed={time.monotonic()-t0:.1f}s", flush=True)
         model.eval().to(device)
-        with torch.inference_mode():
+        print(f"[DIAG] model on {device} elapsed={time.monotonic()-t0:.1f}s", flush=True)
+        with torch.no_grad():
             records = teacher_forced(model, tok, ds, plan, rng, args.batch_size, device)
             generated = free_generation(model, tok, ds, examples, device)
     finally:
