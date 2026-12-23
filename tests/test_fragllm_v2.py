@@ -24,15 +24,19 @@ from dataset.swissprot_v2_dataset import (
 from models.esm_feature_store import ESMFeatureStore, ESMFeatureStoreWriter
 from models.hierarchical_fragment_adapter import (HierarchicalFragmentAdapter, normalize_spans,
                                                   SpanAwareBlockCompressor, BlockCompressor,
-                                                  GlobalTopKSelector, RelativePositionEncoder)
+                                                  GlobalTopKSelector, RelativePositionEncoder,
+                                                  AttentionLayer, CrossAttentionLayer,
+                                                  PreNormAttentionLayer, PreNormCrossAttentionLayer,
+                                                  FRAGMENT_ADAPTER_ARCHS, PRENORM_OUT_NORM_INIT)
 from models.protein_qwen35 import (ProteinQwen35ForCausalLM, ProteinQwen35Config, text_config,
                                    PartialTrainableEmbedding, PartialTrainableLMHead,
                                    ModalityAdapterV2)
-from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2, decode_masks_to_spans, mask_losses
+from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2, QKAttention, decode_masks_to_spans, mask_losses
 from scripts.extract_esm2_3b_features import extract_sequence, window_starts, ESM
 from scripts.train_fragllm_v2 import (configure_stage, optimizer_groups, restore_trainables,
                                       save_trainables, FragTrainer, TrainingArguments,
-                                      compute_eval_save_steps, resolve_resume_checkpoint,
+                                      compute_eval_save_steps, compute_eval_and_save_steps,
+                                      resolve_resume_checkpoint, resolve_fragment_adapter_arch,
                                       distributed_world_size, write_stage_summary, audit_stage1)
 from scripts.precompute_qwen_stage0_prompts import prompt_key, prompt_ids, precompute
 from scripts.train_stage0_proteinsam_v2 import (Stage0Dataset, collate, update, evaluate, lr_factor,
@@ -74,8 +78,9 @@ def tiny_tok():
     return t
 
 
-def cfg():
+def cfg(arch="default"):
     return ProteinQwen35Config(
+        fragment_adapter_arch=arch,
         vocab_size=48, hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
         intermediate_size=64, num_hidden_layers=2, layer_types=["linear_attention", "full_attention"],
         linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8, linear_value_head_dim=8,
@@ -83,8 +88,8 @@ def cfg():
         mrope_section=[1, 1, 2], partial_rotary_factor=1.), esm_dim=16, adapter_dim=24, sam_intermediate=32)
 
 
-def tiny():
-    m = ProteinQwen35ForCausalLM(cfg())
+def tiny(arch="default"):
+    m = ProteinQwen35ForCausalLM(cfg(arch))
     t = tiny_tok()
     m.bind_special_tokens(t)
     return m, t
@@ -265,6 +270,87 @@ def test_topology_and_legacy():
     assert len(c(x[:1], p[:1])[0]) == 1
     _, a, b = c(x[:10], torch.tensor([0, 2, 5, 9, 14, 20, 27, 35, 44, 54]))
     assert len(a) == 8 and int(b[0]) == 6
+
+
+def test_default_fragment_adapter_legacy_export(tmp_path):
+    assert FRAGMENT_ADAPTER_ARCHS == ("default", "prenorm_qknorm")
+    model, tok = tiny()
+    save_trainables(model, tok, tmp_path)
+    path = tmp_path / "config.json"
+    legacy = json.loads(path.read_text())
+    legacy.pop("fragment_adapter_arch", None)
+    path.write_text(json.dumps(legacy))
+    config = ProteinQwen35Config.from_pretrained(tmp_path, local_files_only=True)
+    assert config.fragment_adapter_arch == "default"
+    restored = ProteinQwen35ForCausalLM(config)
+    restored.bind_special_tokens(tok)
+    restore_trainables(restored, tmp_path)
+    adapter = restored.fragment_adapter
+    assert isinstance(adapter.cross_attention, CrossAttentionLayer)
+    assert isinstance(adapter.self_attention_layers[0], AttentionLayer)
+    assert adapter.cross_attention.ffn.ffn[1].out_features == 8
+    assert (adapter.out_layer_norm.weight == 1.).all()
+    # Pin the pre-switch export keys independently of the current adapter constructor.
+    expected = {"latents", "output_proj.weight", "global_selector.query_proj.weight",
+                "global_selector.key_proj.weight"}
+    for table in ("rel_start_emb", "rel_end_emb", "distance_emb", "length_emb", "fg_size_emb",
+                  "span_width_emb", "gap_emb", "num_segs_emb", "ratio_emb", "abs_ratio_emb",
+                  "direction_emb", "overlap_emb", "type_emb", "position_score_bias", "direction_score_bias"):
+        expected.add(f"position_encoder.{table}.weight")
+    for field in ("weight", "bias"):
+        for norm in ("latent_layer_norm", "out_layer_norm"):
+            expected.add(f"{norm}.{field}")
+        for compressor in ("fragment_compressor", "global_compressor"):
+            expected.update(f"{compressor}.{part}.{field}" for part in ("score", "out_norm"))
+        for block in ("cross_attention", "self_attention_layers.0"):
+            expected.add(f"{block}.attn.in_proj_{field}")
+            for part in ("attn.out_proj", "ffn.ffn.0", "ffn.ffn.1", "ffn.ffn.3", "output_layer_norm"):
+                expected.add(f"{block}.{part}.{field}")
+    assert adapter.state_dict().keys() == expected
+    original = torch.load(tmp_path / "non_lora_trainables.pt", weights_only=True)
+    actual = restored.extract_non_lora_state_dict()
+    assert original.keys() == actual.keys()
+    assert all(torch.equal(actual[k], v) for k, v in original.items())
+    with pytest.raises(ValueError, match="fragment_adapter_arch"):
+        ProteinQwen35Config(fragment_adapter_arch="unknown")
+    with pytest.raises(ValueError, match="fragment_adapter_arch"):
+        HierarchicalFragmentAdapter(16, 32, 4, 8, 2, .1, arch="unknown")
+
+
+def test_prenorm_residuals_and_model_initialization():
+    model, _ = tiny("prenorm_qknorm")
+    model.eval()
+    adapter = model.fragment_adapter
+    assert PRENORM_OUT_NORM_INIT == .0135
+    assert (adapter.out_layer_norm.weight == PRENORM_OUT_NORM_INIT).all()
+    assert not adapter.out_layer_norm.bias.count_nonzero()
+    x, memory = torch.randn(4, 16), torch.randn(9, 16)
+    torch.testing.assert_close(model.modality_adapter(x).norm(dim=-1), torch.ones(4))
+    cross, layer = adapter.cross_attention, adapter.self_attention_layers[0]
+    assert isinstance(cross, PreNormCrossAttentionLayer) and isinstance(layer, PreNormAttentionLayer)
+    for block in (cross, layer):
+        assert isinstance(block.attn, QKAttention)
+        assert block.ffn.ffn[1].out_features == 16
+    q, kv = cross.norm_q(x)[None], cross.norm_kv(memory)[None]
+    residual = x + cross.attn(q, kv, kv)[0]
+    torch.testing.assert_close(cross(x, memory), residual + cross.ffn(residual))
+    h = layer.norm(x)[None]
+    residual = x + layer.attn(h, h, h)[0]
+    torch.testing.assert_close(layer(x), residual + layer.ffn(residual))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prenorm_region_scale_and_all_gradients(dtype):
+    adapter = HierarchicalFragmentAdapter(32, 4096, 4, 8, 2, .1, arch="prenorm_qknorm")
+    assert (adapter.out_layer_norm.weight == .0135).all()
+    assert not adapter.out_layer_norm.bias.count_nonzero()
+    out = adapter.to(dtype)(torch.randn(96, 32, dtype=dtype), [(3, 14), (35, 51)])
+    assert out.shape == (4, 4096) and torch.isfinite(out).all()
+    norms = out.float().norm(dim=-1)
+    assert ((norms >= .84) & (norms <= .89)).all()
+    (out.float() * torch.randn(out.shape)).sum().backward()
+    for name, param in adapter.named_parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all(), name
 
 
 def test_background_exclusion_and_selector_gradients():
@@ -782,6 +868,33 @@ def test_stage2_lora_merge_and_reload(tmp_path, monkeypatch):
     assert isinstance(standalone.get_input_embeddings(), torch.nn.Embedding)
     assert isinstance(standalone.get_output_embeddings(), torch.nn.Linear)
     torch.testing.assert_close(standalone.eval()(**b).loss, model(**b).loss)
+
+
+def test_prenorm_stage2_merge_cli_and_reload(tmp_path, monkeypatch, capsys):
+    import ast
+    from scripts import merge_lora_v2
+
+    base, path, output = tmp_path / "base", tmp_path / "adapter", tmp_path / "merged"
+    base.mkdir()
+    mock_checkpoint(base)
+    tok = tiny_tok()
+    m = ProteinQwen35ForCausalLM.from_qwen35_pretrained(base, tok, fragment_adapter_arch="prenorm_qknorm")
+    model = configure_stage(m, 2)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.normal_(std=.001)
+    save_trainables(model, tok, path)
+    monkeypatch.setattr(sys, "argv", ["merge", "--model-path", str(base), "--checkpoint", str(path),
+                                     "--output-dir", str(output), "--device", "cpu", "--check"])
+    merge_lora_v2.main()
+    stats = ast.literal_eval(capsys.readouterr().out.strip().splitlines()[-1])
+    assert stats["reload_max_abs"] == 0.
+    standalone = ProteinQwen35ForCausalLM.from_pretrained(output, local_files_only=True, dtype=torch.bfloat16)
+    assert standalone.config.fragment_adapter_arch == "prenorm_qknorm"
+    assert isinstance(standalone.fragment_adapter.cross_attention, PreNormCrossAttentionLayer)
+    torch.testing.assert_close(standalone.fragment_adapter.state_dict(), m.fragment_adapter.state_dict(),
+                               rtol=0, atol=0)
 
 
 def stage0_grounding(mode, split="val", width=100, length=220, instances=None, **kwargs):
@@ -1737,6 +1850,62 @@ def test_eval_save_steps_and_world(monkeypatch):
     assert distributed_world_size() == 4 and os.environ["LOCAL_RANK"] == "0"
 
 
+def test_fragment_adapter_arch_inheritance(tmp_path):
+    old, revised = tmp_path / "old", tmp_path / "revised"
+    old.mkdir()
+    old_cfg = cfg().to_dict()
+    del old_cfg["fragment_adapter_arch"]
+    (old / "config.json").write_text(json.dumps(old_cfg))
+    arch = "prenorm_qknorm"
+    cfg(arch).save_pretrained(revised)
+    assert resolve_fragment_adapter_arch(1) == "default"
+    assert resolve_fragment_adapter_arch(1, arch) == arch
+    for path, expected in ((old, "default"), (revised, arch)):
+        assert resolve_fragment_adapter_arch(1, resume_ckpt=path) == expected
+        assert resolve_fragment_adapter_arch(1, expected, resume_ckpt=path) == expected
+        assert resolve_fragment_adapter_arch(2, stage1_dir=path) == expected
+        assert resolve_fragment_adapter_arch(2, expected, stage1_dir=path) == expected
+    assert resolve_fragment_adapter_arch(2, stage1_dir=old, resume_ckpt=revised) == arch
+    assert resolve_fragment_adapter_arch(2, stage1_dir=revised, resume_ckpt=old) == "default"
+    with pytest.raises(ValueError, match="conflicts"):
+        resolve_fragment_adapter_arch(1, arch, resume_ckpt=old)
+    with pytest.raises(ValueError, match="conflicts"):
+        resolve_fragment_adapter_arch(2, arch, stage1_dir=old)
+    with pytest.raises(ValueError, match="conflicts"):
+        resolve_fragment_adapter_arch(2, arch, stage1_dir=revised, resume_ckpt=old)
+    with pytest.raises(ValueError, match="fragment_adapter_arch"):
+        resolve_fragment_adapter_arch(1, "invalid")
+    with pytest.raises(ValueError, match="Stage 1"):
+        resolve_fragment_adapter_arch(2)
+
+
+def test_eval_and_save_intervals(tmp_path):
+    dims = (720512, 4, 4, 4)
+    assert compute_eval_and_save_steps(*dims, save_steps=0) == (5629, 5629)
+    assert compute_eval_and_save_steps(*dims, save_steps=6000) == (6000, 6000)
+    assert compute_eval_and_save_steps(*dims, max_steps=6, save_steps=2) == (6, 2)
+    with pytest.raises(ValueError, match="save_steps"):
+        compute_eval_and_save_steps(*dims, save_steps=-1)
+    e, s = compute_eval_and_save_steps(*dims, save_steps=938)
+    assert (e, s) == (5628, 938)
+    args = TrainingArguments(output_dir=str(tmp_path), use_cpu=True, report_to="none",
+                             eval_strategy="steps", save_strategy="steps", eval_steps=e, save_steps=s,
+                             load_best_model_at_end=(s % e == 0), metric_for_best_model="eval_loss",
+                             greater_is_better=False, save_total_limit=2)
+    assert not args.load_best_model_at_end
+
+
+@pytest.mark.parametrize("option, value", [("--save-steps", "-1"), ("--save-total-limit", "0"),
+                                           ("--save-total-limit", "-1"), ("--fragment-adapter-arch", "bad")])
+def test_invalid_stage1_options(tmp_path, monkeypatch, capsys, option, value):
+    from scripts import train_fragllm_v2 as train
+    monkeypatch.setattr(sys, "argv", ["train", "--stage", "1", "--output-dir", str(tmp_path),
+                                     "--feature-store", "unused", option, value])
+    with pytest.raises(SystemExit) as exc:
+        train.main()
+    assert exc.value.code == 2 and option in capsys.readouterr().err.splitlines()[-1]
+
+
 def test_resolve_resume_checkpoint(tmp_path):
     assert resolve_resume_checkpoint(True, tmp_path / "absent") is None
     assert resolve_resume_checkpoint(True, tmp_path) is None
@@ -1818,6 +1987,80 @@ def test_bucket_mid_epoch_resume_with_batch_sampler_shard(tmp_path, monkeypatch)
         handle.remove()
 
 
+@pytest.mark.parametrize("max_steps, last", [(6, 6), (10, 8)])
+def test_stage1_frequent_save_resume_and_best_export(tmp_path, monkeypatch, max_steps, last):
+    from functools import partial
+    from transformers import EarlyStoppingCallback, TrainerCallback
+    from scripts import train_fragllm_v2 as train
+
+    base, stage0, root = tmp_path / "base", tmp_path / "stage0.pt", tmp_path / "output"
+    base.mkdir()
+    mock_checkpoint(base)
+    tiny_tok().save_pretrained(base)
+    model, _ = tiny()
+    model.protein_sam.save_model(stage0)
+    data = [batch() for _ in range(8)]
+    monkeypatch.setattr(train, "SwissProtV2Dataset", lambda tok, split, *a, **kw:
+                        data if split == "train" else data[:1])
+    monkeypatch.setattr(train, "SwissProtV2Collator", lambda tok: lambda items: items[0])
+    monkeypatch.setattr(train, "TrainingArguments", partial(TrainingArguments, use_cpu=True))
+    starts = []
+
+    class Interrupt(TrainerCallback):
+        def on_train_begin(self, args, state, control, **kwargs):
+            starts.append(state.global_step)
+            assert (args.save_steps, args.eval_steps, args.save_total_limit) == (2, 4, 2)
+            assert not args.load_best_model_at_end
+
+        def on_save(self, args, state, control, **kwargs):
+            if state.global_step == 4:
+                raise InterruptedError("preempted after checkpoint-4")
+
+    class TrialTrainer(FragTrainer):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            assert any(isinstance(cb, EarlyStoppingCallback) for cb in self.callback_handler.callbacks)
+            self.add_callback(Interrupt())
+
+        def evaluation_loop(self, *args, **kwargs):
+            result = super().evaluation_loop(*args, **kwargs)
+            # Force the real evaluation after resume to rank below checkpoint-4.
+            if self.state.global_step > 4:
+                result.metrics["eval_loss"] += 100.
+            return result
+
+    monkeypatch.setattr(train, "FragTrainer", TrialTrainer)
+    argv = ["train", "--stage", "1", "--model-path", str(base), "--output-dir", str(root),
+            "--feature-store", "unused", "--batch-size", "1", "--grad-accum", "1", "--workers", "0",
+            "--length-bucket-mult", "0", "--lr", ".002", "--deepspeed", "none", "--save-steps", "2",
+            "--save-total-limit", "2", "--max-steps", str(max_steps), "--patience", "1", "--resume"]
+    monkeypatch.setattr(sys, "argv", argv + ["--stage0", str(stage0), "--fragment-adapter-arch", "prenorm_qknorm"])
+    with pytest.raises(InterruptedError, match="checkpoint-4"):
+        train.main()
+    best = root / "checkpoint-4"
+    assert resolve_resume_checkpoint(True, root) == str(best)
+    assert (root / "checkpoint-2" / "optimizer.pt").is_file()
+    assert not (root / "stage1_summary.json").exists()
+    monkeypatch.setattr(sys, "argv", argv)
+    train.main()
+    assert starts == [0, 4]
+    latest = root / f"checkpoint-{last}"
+    assert set(root.glob("checkpoint-*")) == {best, latest}
+    assert resolve_fragment_adapter_arch(1, resume_ckpt=root) == "prenorm_qknorm"
+    summary = audit_stage1(root)
+    assert summary["global_step"] == last and summary["best_model_checkpoint"] == str(best)
+    assert [r["step"] for r in summary["eval_history"]] == [4, last]
+    assert summary["eval_loss"] == summary["best_metric"] == summary["eval_history"][0]["eval_loss"]
+
+    def weights(path):
+        return torch.load(path / "non_lora_trainables.pt", map_location="cpu", weights_only=True)
+
+    exported, selected, final = map(weights, (root, best, latest))
+    assert exported.keys() == selected.keys() == final.keys()
+    assert all(torch.equal(exported[k], selected[k]) for k in selected)
+    assert any(not torch.equal(exported[k], final[k]) for k in final)
+
+
 def test_stage1_component_logs_optimizer_and_summary(tmp_path, capsys, monkeypatch):
     m, t = tiny()
     args = TrainingArguments(output_dir=str(tmp_path), use_cpu=True, report_to="none",
@@ -1884,8 +2127,9 @@ def test_stage1_component_logs_optimizer_and_summary(tmp_path, capsys, monkeypat
     assert all(empty[k] is None for k in ("eval_loss", "eval_ce_loss", "eval_position_loss"))
 
 
-def test_stage1_offline_audit(tmp_path):
-    m, t = tiny()
+@pytest.mark.parametrize("arch", FRAGMENT_ADAPTER_ARCHS)
+def test_stage1_offline_audit(tmp_path, arch, capsys):
+    m, t = tiny(arch)
     configure_stage(m, 1)
     count = sum(p.numel() for p in m.parameters() if p.requires_grad)
     save_trainables(m, t, tmp_path)
@@ -1894,10 +2138,14 @@ def test_stage1_offline_audit(tmp_path):
     summary = dict(stage=1, global_step=2, best_model_checkpoint="checkpoint-1", trainable_params=count,
                    eval_loss=2., eval_ce_loss=1., eval_position_loss=.2)
     summary_path.write_text(json.dumps(summary))
+    assert audit_stage1(tmp_path) == summary
+    w = m.fragment_adapter.out_layer_norm.weight.float()
+    assert (f"fragment_adapter_arch={arch} out_layer_norm.weight mean={w.mean().item():.6f} "
+            f"l2={w.norm().item():.6f}") in capsys.readouterr().out
     assert audit_stage1(tmp_path, count) == summary
+    summary_path.write_text(json.dumps(dict(summary, trainable_params=count + 1)))
     with pytest.raises(ValueError, match="summary"):
         audit_stage1(tmp_path)
-    summary_path.write_text(json.dumps(dict(summary, trainable_params=count + 1)))
     with pytest.raises(ValueError, match="trainable parameters"):
         audit_stage1(tmp_path, count + 1)
     summary_path.write_text(json.dumps(dict(summary, eval_position_loss=None)))
@@ -1914,6 +2162,12 @@ def test_stage1_offline_audit(tmp_path):
     torch.save({**state, "embed_tokens.new_rows": state["embed_tokens.new_rows"].T}, weights)
     with pytest.raises(ValueError, match="Invalid tensor"):
         audit_stage1(tmp_path, count)
+    torch.save({**state, "lm_head.new_rows": state["lm_head.new_rows"].long()}, weights)
+    with pytest.raises(ValueError, match="Invalid tensor"):
+        audit_stage1(tmp_path)
+    torch.save({**state, "unused": torch.zeros(1)}, weights)
+    with pytest.raises(ValueError, match="Unexpected"):
+        audit_stage1(tmp_path)
     state["lm_head.new_rows"][0, 0] = torch.nan
     torch.save(state, weights)
     with pytest.raises(ValueError, match="Non-finite"):
@@ -1923,11 +2177,12 @@ def test_stage1_offline_audit(tmp_path):
         audit_stage1(tmp_path, count)
 
 
-def test_stage1_9b_export_schema(tok, tmp_path):
+@pytest.mark.parametrize("arch, expected", [("default", 313_712_401), ("prenorm_qknorm", 320_274_961)])
+def test_stage1_9b_export_schema(tok, tmp_path, arch, expected):
     # Exercise the production parameter budget and real tokenizer with just one
     # shared CPU scalar for the module weights and a metadata-only backbone.
     with torch.device("meta"):
-        model = ProteinQwen35ForCausalLM(ProteinQwen35Config(**text_config(QWEN)))
+        model = ProteinQwen35ForCausalLM(ProteinQwen35Config(**text_config(QWEN), fragment_adapter_arch=arch))
     model.bind_special_tokens(tok)
     zero = torch.zeros((), dtype=torch.bfloat16)
     for name in model.extra_modules:
@@ -1938,7 +2193,7 @@ def test_stage1_9b_export_schema(tok, tmp_path):
         layer.extra_weight = torch.nn.Parameter(zero.expand(layer.extra_weight.shape))
     configure_stage(model, 1)
     count = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    assert count == 313_712_401 and model.config.orig_vocab_size == 248_320
+    assert count == expected and model.config.orig_vocab_size == 248_320
     save_trainables(model, tok, tmp_path)
     summary = dict(stage=1, global_step=2, best_model_checkpoint="checkpoint-1", trainable_params=count,
                    eval_loss=2., eval_ce_loss=1., eval_position_loss=.2)

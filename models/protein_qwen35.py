@@ -11,7 +11,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from dataset.swissprot_v2_dataset import SPECIAL_TOKENS, bind_tokens
 from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2, decode_masks_to_spans
-from models.hierarchical_fragment_adapter import HierarchicalFragmentAdapter
+from models.hierarchical_fragment_adapter import FRAGMENT_ADAPTER_ARCHS, HierarchicalFragmentAdapter
 
 
 class _PartialTokenTable(nn.Module):
@@ -82,12 +82,15 @@ class ProteinQwen35Config(Qwen3_5TextConfig):
 
     def __init__(self, esm_dim=2560, adapter_dim=2048, adapter_dropout=.1,
                  sam_intermediate=1280, protein_heads=8, ce_loss_weight=1.,
-                 position_loss_weight=5., **kwargs):
+                 position_loss_weight=5., fragment_adapter_arch="default", **kwargs):
+        if fragment_adapter_arch not in FRAGMENT_ADAPTER_ARCHS:
+            raise ValueError(f"Invalid fragment_adapter_arch: {fragment_adapter_arch!r}")
         kwargs.pop("model_type", None)
         super().__init__(**kwargs)
         self.esm_dim, self.adapter_dim = esm_dim, adapter_dim
         self.adapter_dropout, self.sam_intermediate = adapter_dropout, sam_intermediate
         self.protein_heads = protein_heads
+        self.fragment_adapter_arch = fragment_adapter_arch
         self.ce_loss_weight, self.position_loss_weight = ce_loss_weight, position_loss_weight
 
 
@@ -155,7 +158,8 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
             super().__init__(config)
         d, h = config.esm_dim, config.hidden_size
         self.modality_adapter = ModalityAdapterV2(d, config.adapter_dim, h, config.adapter_dropout)
-        self.fragment_adapter = HierarchicalFragmentAdapter(d, h, 4, config.protein_heads, 2, .1)
+        self.fragment_adapter = HierarchicalFragmentAdapter(
+            d, h, 4, config.protein_heads, 2, .1, arch=config.fragment_adapter_arch)
         self.protein_sam = ProteinSAMV2(d, h, config.protein_heads, 2, config.sam_intermediate)
 
     @classmethod

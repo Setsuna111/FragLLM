@@ -19,6 +19,7 @@ from dataset.swissprot_v2_dataset import (DATA, QWEN, default_data_dir, default_
                                          SwissProtV2Dataset, SwissProtV2Collator, weighted_sampler,
                                          LengthBucketSampler, SPECIAL_TOKENS)
 from models.esm_feature_store import _publish
+from models.hierarchical_fragment_adapter import FRAGMENT_ADAPTER_ARCHS
 from models.protein_qwen35 import ProteinQwen35Config, ProteinQwen35ForCausalLM
 from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2
 
@@ -39,6 +40,31 @@ def compute_eval_save_steps(dataset_len, batch_size, grad_accum, world, max_step
     total_steps = math.ceil(dataset_len / (batch_size * grad_accum * world))
     half = max(1, total_steps // 2)
     return min(half, max_steps) if max_steps > 0 else half
+
+
+def compute_eval_and_save_steps(dataset_len, batch_size, grad_accum, world, max_steps=-1,
+                                save_steps=0) -> tuple[int, int]:
+    half_raw = compute_eval_save_steps(dataset_len, batch_size, grad_accum, world, max_steps)
+    if save_steps < 0:
+        raise ValueError("save_steps must be non-negative")
+    if save_steps == 0:
+        return half_raw, half_raw
+    # Every evaluation must have its own checkpoint for best-model selection.
+    return max(save_steps, (half_raw // save_steps) * save_steps), save_steps
+
+
+def resolve_fragment_adapter_arch(stage, cli_arch="default", stage1_dir=None, resume_ckpt=None):
+    if cli_arch not in FRAGMENT_ADAPTER_ARCHS:
+        raise ValueError(f"Invalid fragment_adapter_arch: {cli_arch!r}")
+    if resume_ckpt is None and stage != 2:
+        return cli_arch
+    source = resume_ckpt if resume_ckpt is not None else stage1_dir
+    if source is None:
+        raise ValueError("Stage 2 requires a Stage 1 export or a resume checkpoint")
+    arch = ProteinQwen35Config.from_pretrained(source, local_files_only=True).fragment_adapter_arch
+    if cli_arch != "default" and cli_arch != arch:
+        raise ValueError(f"--fragment-adapter-arch {cli_arch} conflicts with {arch} in {source}")
+    return arch
 
 
 def resolve_resume_checkpoint(resume_arg, output_dir):
@@ -248,36 +274,42 @@ def write_stage_summary(trainer, stage, metrics):
     print(f"best_model_checkpoint={checkpoint} best_metric={state.best_metric}", flush=True)
 
 
-def audit_stage1(directory, expected_params=313_712_401):
+def audit_stage1(directory, expected_params=None):
     """Check the exact export schema on CPU without materializing the Qwen weights."""
     root = Path(directory)
     for name in ("config.json", "tokenizer_config.json", "tokenizer.json", "chat_template.jinja",
                  "stage1_summary.json", "non_lora_trainables.pt"):
         if not (root / name).is_file() or not (root / name).stat().st_size:
             raise ValueError(f"Missing or empty export file: {name}")
-    summary = json.loads((root / "stage1_summary.json").read_bytes())
-    step, best = summary.get("global_step"), summary.get("best_model_checkpoint")
-    if (summary.get("stage") != 1 or type(step) is not int or step <= 0
-            or not isinstance(best, str) or not best.strip() or summary.get("trainable_params") != expected_params):
-        raise ValueError("Invalid Stage 1 summary")
-    for key in EVAL_LOSSES:
-        value = summary.get(key)
-        if type(value) not in (int, float) or not math.isfinite(value):
-            raise ValueError(f"Invalid {key}: {value}")
-
     cfg = ProteinQwen35Config.from_pretrained(root, local_files_only=True)
-    tok = AutoTokenizer.from_pretrained(root, local_files_only=True)
-    ids = list(range(cfg.orig_vocab_size, cfg.orig_vocab_size + 5))
-    if (len(tok) != cfg.vocab_size or cfg.vocab_size != ids[-1] + 1
-            or tok.convert_tokens_to_ids(SPECIAL_TOKENS) != ids
-            or [getattr(cfg, token.strip("<>") + "_id", None) for token in SPECIAL_TOKENS] != ids):
-        raise ValueError("Stage 1 tokenizer/config mismatch")
     with torch.device("meta"):
         model = ProteinQwen35ForCausalLM(cfg)
     expected = {f"{name}.{key}": p.shape for name in model.extra_modules
                 for key, p in getattr(model, name).named_parameters()}
     for name in ("embed_tokens.new_rows", "lm_head.new_rows"):
         expected[name] = (5, cfg.hidden_size)
+    meta_params = sum(math.prod(shape) for shape in expected.values())
+    dims = (cfg.hidden_size, cfg.esm_dim, cfg.adapter_dim, cfg.sam_intermediate, cfg.protein_heads)
+    if cfg.fragment_adapter_arch == "default" and dims == (4096, 2560, 2048, 1280, 8):
+        assert meta_params == 313_712_401, f"Unexpected default Stage 1 parameter count: {meta_params}"
+    target_params = meta_params if expected_params is None else expected_params
+
+    summary = json.loads((root / "stage1_summary.json").read_bytes())
+    step, best = summary.get("global_step"), summary.get("best_model_checkpoint")
+    if (summary.get("stage") != 1 or type(step) is not int or step <= 0
+            or not isinstance(best, str) or not best.strip() or summary.get("trainable_params") != target_params):
+        raise ValueError("Invalid Stage 1 summary")
+    for key in EVAL_LOSSES:
+        value = summary.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Invalid {key}: {value}")
+
+    tok = AutoTokenizer.from_pretrained(root, local_files_only=True)
+    ids = list(range(cfg.orig_vocab_size, cfg.orig_vocab_size + 5))
+    if (len(tok) != cfg.vocab_size or cfg.vocab_size != ids[-1] + 1
+            or tok.convert_tokens_to_ids(SPECIAL_TOKENS) != ids
+            or [getattr(cfg, token.strip("<>") + "_id", None) for token in SPECIAL_TOKENS] != ids):
+        raise ValueError("Stage 1 tokenizer/config mismatch")
 
     state = torch.load(root / "non_lora_trainables.pt", map_location="cpu", weights_only=True)
     if state.keys() != expected.keys():
@@ -285,13 +317,17 @@ def audit_stage1(directory, expected_params=313_712_401):
     count = 0
     for key, shape in expected.items():
         value = state[key]
-        if not torch.is_tensor(value) or value.shape != shape or not value.is_floating_point():
-            raise ValueError(f"Invalid tensor: {key}, expected shape {shape}")
+        if (not torch.is_tensor(value) or value.shape != shape
+                or value.dtype not in (torch.bfloat16, torch.float32)):
+            raise ValueError(f"Invalid tensor: {key}, expected shape {shape} and bf16/fp32 dtype")
         if not torch.isfinite(value).all():
             raise ValueError(f"Non-finite tensor: {key}")
         count += value.numel()
-    if count != expected_params:
-        raise ValueError(f"Stage 1 trainable parameters: {count}, expected {expected_params}")
+    if count != target_params:
+        raise ValueError(f"Stage 1 trainable parameters: {count}, expected {target_params}")
+    weight = state["fragment_adapter.out_layer_norm.weight"].float()
+    print(f"fragment_adapter_arch={cfg.fragment_adapter_arch} out_layer_norm.weight "
+          f"mean={weight.mean().item():.6f} l2={weight.norm().item():.6f}", flush=True)
     return summary
 
 
@@ -303,6 +339,8 @@ def main():
     p.add_argument("--feature-store", required=True)
     p.add_argument("--stage0", type=Path, help="Stage 0 best.pt")
     p.add_argument("--stage1", type=Path, help="Stage 1 export directory")
+    p.add_argument("--fragment-adapter-arch", choices=FRAGMENT_ADAPTER_ARCHS, default="default",
+                   help="Stage 1 architecture (resume and Stage 2 inherit the saved config)")
     p.add_argument("--output-dir", required=True)
     p.add_argument("--max-seq-len", type=int, default=2048)
     p.add_argument("--batch-size", type=int, default=1)
@@ -315,6 +353,8 @@ def main():
                    help="upweight short and discontinuous sites in training (with replacement)")
     p.add_argument("--patience", type=int, default=2)
     p.add_argument("--max-steps", type=int, default=-1)
+    p.add_argument("--save-steps", type=int, default=0, help="checkpoint interval (0 follows evaluation)")
+    p.add_argument("--save-total-limit", type=int, default=3)
     p.add_argument("--resume", nargs="?", const=True, help="checkpoint directory or latest")
     p.add_argument("--deepspeed", default=str(REPO_ROOT / "scripts/zero2_gpu_only.json"),
                    help="ZeRO-2 config or 'none' for plain Trainer")
@@ -323,13 +363,18 @@ def main():
     a = p.parse_args()
     if a.length_bucket_mult < 0:
         p.error("--length-bucket-mult must be non-negative")
+    if a.save_steps < 0:
+        p.error("--save-steps must be non-negative")
+    if a.save_total_limit < 1:
+        p.error("--save-total-limit must be positive")
     world = distributed_world_size()
     resume_ckpt = resolve_resume_checkpoint(a.resume, a.output_dir)
     if resume_ckpt is None and not (a.stage0 if a.stage == 1 else a.stage1):
         p.error(f"no valid checkpoint: provide --stage{a.stage - 1} to initialize stage {a.stage}")
+    arch = resolve_fragment_adapter_arch(a.stage, a.fragment_adapter_arch, a.stage1, resume_ckpt)
     set_seed(a.seed)
     tok = AutoTokenizer.from_pretrained(a.model_path, local_files_only=True)
-    model = ProteinQwen35ForCausalLM.from_qwen35_pretrained(a.model_path, tok)
+    model = ProteinQwen35ForCausalLM.from_qwen35_pretrained(a.model_path, tok, fragment_adapter_arch=arch)
     if resume_ckpt is None:
         if a.stage == 1:
             model.protein_sam.load_state_dict(ProteinSAMV2.load_model(a.stage0).state_dict())
@@ -338,7 +383,10 @@ def main():
     model = configure_stage(model, a.stage)
     train, val = [SwissProtV2Dataset(tok, split, a.data_dir, a.feature_store, max_seq_len=a.max_seq_len)
                   for split in ("train", "val")]
-    half = compute_eval_save_steps(len(train), a.batch_size, a.grad_accum, world, a.max_steps)
+    eval_steps, save_steps = compute_eval_and_save_steps(
+        len(train), a.batch_size, a.grad_accum, world, a.max_steps, a.save_steps)
+    # Transformers 5.24.1 requires this direction of divisibility for automatic reload.
+    hf_load_best = (save_steps % eval_steps == 0)
     args = TrainingArguments(
         output_dir=a.output_dir, num_train_epochs=1 if a.stage == 1 else 3, max_steps=a.max_steps,
         per_device_train_batch_size=a.batch_size, per_device_eval_batch_size=a.batch_size,
@@ -347,9 +395,9 @@ def main():
         bf16=True, activation_checkpointing=True, activation_checkpointing_kwargs={"use_reentrant": False},
         remove_unused_columns=False, label_names=["labels"], prediction_loss_only=True,
         ddp_find_unused_parameters=False, average_tokens_across_devices=False, seed=a.seed,
-        eval_strategy="steps", eval_steps=half, save_strategy="steps", save_steps=half,
-        load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False,
-        save_total_limit=3, logging_steps=10, report_to="none", local_rank=a.local_rank,
+        eval_strategy="steps", eval_steps=eval_steps, save_strategy="steps", save_steps=save_steps,
+        load_best_model_at_end=hf_load_best, metric_for_best_model="eval_loss", greater_is_better=False,
+        save_total_limit=a.save_total_limit, logging_steps=10, report_to="none", local_rank=a.local_rank,
         deepspeed=None if a.deepspeed.lower() == "none" else a.deepspeed)
     trainer = FragTrainer(model=model, args=args, processing_class=tok, balanced_sampling=a.balanced_sampling,
                           length_bucket_mult=a.length_bucket_mult,
@@ -357,6 +405,8 @@ def main():
                           sam_lr=a.sam_lr if a.sam_lr is not None else (1e-5 if a.stage == 1 else a.lr),
                           callbacks=[EarlyStoppingCallback(early_stopping_patience=a.patience)])
     result = trainer.train(resume_from_checkpoint=resume_ckpt)
+    if not args.load_best_model_at_end and trainer.state.best_model_checkpoint is not None:
+        trainer._load_best_model()
     trainer.save_model(a.output_dir)
     write_stage_summary(trainer, a.stage, result.metrics)
 

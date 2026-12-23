@@ -3,6 +3,11 @@ from typing import Optional, Sequence, Tuple
 import torch
 from torch import Tensor, nn
 
+from model_grounding_segformer.protein_sam_v2 import QKAttention
+
+FRAGMENT_ADAPTER_ARCHS = ("default", "prenorm_qknorm")
+PRENORM_OUT_NORM_INIT = 0.0135
+
 
 class FeedForwardNetwork(nn.Module):
     def __init__(self, emb_dim: int, dropout: float, ff_expansion: float = 2.0) -> None:
@@ -50,6 +55,36 @@ class CrossAttentionLayer(nn.Module):
         attended = attended.squeeze(0)
         latents = self.ffn(residuals + attended) + residuals
         return self.output_layer_norm(latents)
+
+
+class PreNormCrossAttentionLayer(nn.Module):
+    def __init__(self, emb_dim: int, num_heads: int, dropout: float, ff_expansion: float = 1.0) -> None:
+        super().__init__()
+        self.norm_q = nn.LayerNorm(emb_dim)
+        self.norm_kv = nn.LayerNorm(emb_dim)
+        self.attn = QKAttention(emb_dim, num_heads, dropout)
+        self.drop = nn.Dropout(dropout)
+        self.ffn = FeedForwardNetwork(emb_dim, dropout, ff_expansion=ff_expansion)
+
+    def forward(self, latents: Tensor, memory: Tensor) -> Tensor:
+        q = self.norm_q(latents).unsqueeze(0)
+        kv = self.norm_kv(memory).unsqueeze(0)
+        latents = latents + self.drop(self.attn(q, kv, kv).squeeze(0))
+        return latents + self.ffn(latents)
+
+
+class PreNormAttentionLayer(nn.Module):
+    def __init__(self, emb_dim: int, num_heads: int, dropout: float, ff_expansion: float = 1.0) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(emb_dim)
+        self.attn = QKAttention(emb_dim, num_heads, dropout)
+        self.drop = nn.Dropout(dropout)
+        self.ffn = FeedForwardNetwork(emb_dim, dropout, ff_expansion=ff_expansion)
+
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        h = self.norm(hidden_states).unsqueeze(0)
+        hidden_states = hidden_states + self.drop(self.attn(h, h, h).squeeze(0))
+        return hidden_states + self.ffn(hidden_states)
 
 
 def normalize_spans(ref, length, device):
@@ -276,8 +311,11 @@ class HierarchicalFragmentAdapter(nn.Module):
         global_block_size: int = 32,
         global_topk: int = 8,
         max_sub_tokens: int = 8,
+        arch: str = "default",
     ) -> None:
         super().__init__()
+        if arch not in FRAGMENT_ADAPTER_ARCHS:
+            raise ValueError(f"Invalid fragment_adapter_arch: {arch!r}")
         self.latents = nn.Parameter(torch.randn(latent_size, protein_emb_dim))
         self.latent_layer_norm = nn.LayerNorm(protein_emb_dim)
         self.position_encoder = RelativePositionEncoder(protein_emb_dim)
@@ -288,12 +326,22 @@ class HierarchicalFragmentAdapter(nn.Module):
             protein_emb_dim, block_size=global_block_size, max_tokens=None
         )
         self.global_selector = GlobalTopKSelector(protein_emb_dim, topk=global_topk)
-        self.cross_attention = CrossAttentionLayer(protein_emb_dim, num_heads, dropout)
-        self.self_attention_layers = nn.ModuleList(
-            [AttentionLayer(protein_emb_dim, num_heads, dropout, ff_expansion=1) for _ in range(num_layers - 1)]
-        )
+        if arch == "default":
+            self.cross_attention = CrossAttentionLayer(protein_emb_dim, num_heads, dropout)
+            self.self_attention_layers = nn.ModuleList(
+                [AttentionLayer(protein_emb_dim, num_heads, dropout, ff_expansion=1) for _ in range(num_layers - 1)]
+            )
+        else:
+            self.cross_attention = PreNormCrossAttentionLayer(protein_emb_dim, num_heads, dropout, ff_expansion=1.0)
+            self.self_attention_layers = nn.ModuleList(
+                [PreNormAttentionLayer(protein_emb_dim, num_heads, dropout, ff_expansion=1.0)
+                 for _ in range(num_layers - 1)]
+            )
         self.output_proj = nn.Linear(protein_emb_dim, text_emb_dim, bias=False)
         self.out_layer_norm = nn.LayerNorm(text_emb_dim)
+        if arch == "prenorm_qknorm":
+            nn.init.constant_(self.out_layer_norm.weight, PRENORM_OUT_NORM_INIT)
+            nn.init.zeros_(self.out_layer_norm.bias)
 
     def forward(self, protein_features: Tensor,
                 position_ref: Tuple[int, int] | Sequence[Tuple[int, int]] | Tensor) -> Tensor:

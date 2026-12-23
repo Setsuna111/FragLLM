@@ -12,7 +12,7 @@ from peft.tuners.lora import LoraLayer
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 from dataset.swissprot_v2_dataset import QWEN, default_qwen_path
-from models.protein_qwen35 import ProteinQwen35ForCausalLM
+from models.protein_qwen35 import ProteinQwen35Config, ProteinQwen35ForCausalLM
 from scripts.train_fragllm_v2 import restore_trainables
 
 
@@ -103,7 +103,9 @@ def main():
     p.add_argument("--check", action=argparse.BooleanOptionalAction, default=True)
     a = p.parse_args()
     tok = AutoTokenizer.from_pretrained(a.checkpoint, local_files_only=True)
-    base = ProteinQwen35ForCausalLM.from_qwen35_pretrained(a.model_path, tok)
+    ckpt_cfg = ProteinQwen35Config.from_pretrained(a.checkpoint, local_files_only=True)
+    base = ProteinQwen35ForCausalLM.from_qwen35_pretrained(
+        a.model_path, tok, fragment_adapter_arch=ckpt_cfg.fragment_adapter_arch)
     model = merge_model(base, a.checkpoint).to(a.device)
     print(export_merged(model, tok, a.output_dir, a.check))
 
