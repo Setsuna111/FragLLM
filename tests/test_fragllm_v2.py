@@ -1944,3 +1944,320 @@ def test_stage1_9b_export_schema(tok, tmp_path):
                    eval_loss=2., eval_ce_loss=1., eval_position_loss=.2)
     (tmp_path / "stage1_summary.json").write_text(json.dumps(summary))
     assert audit_stage1(tmp_path) == summary
+
+
+# Stage 1 diagnostics. All model calls here use tiny CPU weights.
+from scripts import diagnose_stage1_v2 as diag
+
+
+def test_diag_curve_and_spikes(tmp_path):
+    log = tmp_path / "run_stage1_align_v2.log"
+    (tmp_path / "stage1_summary.json").write_text('{"global_step": 1010}')
+    log.write_text(
+        "init\n{'eval_loss': 1.2, 'eval_ce_loss': .1}\n"
+        "{'loss':'1', 'ce_loss':'0.5', 'position_loss': '0.1', 'grad_norm':'1e-3'}\r"
+        "49%|#####   | 500/1010 [1:00]\r"
+        "{'loss':'20', 'ce_loss':1, 'position_loss':0.15, 'grad_norm':2}\n"
+        "{'loss':'3', 'ce_loss':2, 'position_loss':0.2, 'grad_norm':4}\n"
+        '{"step":520,"loss":1,"ce_loss":1,"position_loss":0.1,"grad_norm":"inf"}\n'
+        "{'step':530,'loss':1,'ce_loss':1,'position_loss':0.1,'grad_norm':1}\n"
+        "{'step':540,'loss':1,'ce_loss':1,'position_loss':0.1,'grad_norm':1}\n"
+        "{'step':1000,'loss':nan,'ce_loss':1,'position_loss':0.1,'grad_norm':1}\n"
+        "{'step':1010,'loss':2,'ce_loss':1,'position_loss':0.2,'grad_norm':1}\n")
+    curve = diag.training_curve(log)
+    json.dumps(curve, allow_nan=False)
+    a, b = curve["bins"]
+    assert (a["n"], b["n"], a["end"], b["start"]) == (7, 1, 1000, 1001)
+    assert a["spike_steps"] == [510, 520, 1000] and a["nonfinite"] == 2
+    assert a["max_grad_norm"] == 4 and a["loss"] == pytest.approx(27 / 6)
+    assert a["ce_loss"] == pytest.approx(7.5 / 7)
+    assert b["position_loss"] == .2 and b["spikes"] == 0
+    assert curve["records"][0]["step"] == 10 and 20 in curve["missing_steps"]
+    # A progress line can anchor only one record. Later lines may be missing
+    # from the progress bar even though every Trainer dict was printed.
+    log.write_text("50%|#### | 500/1010 [1:00]\r" +
+                   "{'loss':1,'ce_loss':1,'position_loss':0,'grad_norm':2}\n" * 3)
+    assert [r["step"] for r in diag.training_curve(log)["records"]] == [500, 510, 520]
+
+
+def test_diag_static_weights(tmp_path):
+    m, _ = tiny()
+    stage0 = tmp_path / "best.pt"
+    m.protein_sam.save_model(stage0)
+    with torch.no_grad():
+        m.protein_sam.pos_scale.fill_(.75)
+        m.fragment_adapter.position_encoder.direction_score_bias.weight[0] = .125
+        m.token_tables[0][2].fill_(2)
+    torch.save(m.extract_non_lora_state_dict(), tmp_path / "non_lora_trainables.pt")
+    w = diag.audit_weights(m, stage0, tmp_path)
+    assert w["pos_scale"] == [.5, .75]
+    assert w["protein_sam"]["pos_scale"]["relative_l2"] == .5
+    assert w["protein_sam"]["Overall"]["max_abs"] == .25
+    assert w["protein_sam"]["two_way"]["delta_l2"] == 0.
+    assert w["protein_sam"]["input_norm"]["relative_l2"] == 0.
+    parts = w["fragment_parameters"]
+    assert parts["position_encoder.position_score_bias.weight"]["nonzero_fraction"] == 0
+    d = parts["position_encoder.direction_score_bias.weight"]
+    assert d["zero_initialized"] and d["l2"] == .125 and d["nonzero_fraction"] == 1 / 3
+    assert not parts["global_selector.query_proj.weight"]["zero_initialized"]
+    assert w["fragment_adapter"]["latents"]["l2"] > 0
+    assert w["modality_adapter"]["0.weight"]["std"] == pytest.approx(
+        m.modality_adapter[0].weight.std(unbiased=False).item())
+    emb = w["token_tables"]["embed_tokens"]
+    assert emb["new_rows"]["<frag_position>"]["l2"] == pytest.approx(2 * math.sqrt(32))
+    assert emb["original_mean_l2"] == pytest.approx(m.model.embed_tokens.base_weight.norm(dim=1).mean().item())
+    assert w["token_tables"]["lm_head"]["original_rows"] == 48
+
+
+def test_diag_shift_and_real_donor(tmp_path):
+    import random
+    rng = random.Random(42)
+    for spans, length in [([(1, 3), (6, 9)], 20), ([(0, 2), (8, 10)], 10), ([(4, 5)], 9)]:
+        ref = diag.shifted_ref(spans, length, rng)
+        assert sorted(b - a for a, b in ref) == sorted(b - a for a, b in spans)
+        occupied = {i for a, b in spans for i in range(a, b)}
+        for a, b in ref:
+            assert 0 <= a < b <= length and not occupied.intersection(range(a, b))
+            occupied.update(range(a, b))
+        if length == 20:
+            assert ref[1][0] - ref[0][1] == 3
+    assert diag.shifted_ref([(2, 6)], 8, rng) is None
+    assert diag.shifted_ref([(1, 7)], 8, rng) is None
+    lengths = {"a": 13, "b": 8, "c": 2}
+    with ESMFeatureStoreWriter(tmp_path, 1) as writer:
+        for uid, n in lengths.items():
+            writer.write(uid, torch.arange(n)[:, None])
+    store = ESMFeatureStore(tmp_path)
+    x, donor = diag.wrong_protein(store, lengths, "a", 4, rng)
+    assert donor == dict(uid="b", length=8, start=2, tiled=False)
+    assert x.flatten().tolist() == [2, 3, 4, 5]
+    x, donor = diag.wrong_protein(store, lengths, "a", 13, rng)
+    assert donor["tiled"] and donor["uid"] == "b"
+    assert x.flatten().tolist() == list(range(8)) + list(range(5))
+    with pytest.raises(ValueError, match="another val"):
+        diag.wrong_protein(store, {"a": 13}, "a", 3, rng)
+    store.close()
+
+
+@pytest.mark.parametrize("has_masks", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_diag_matches_forward(has_masks, dtype):
+    m, _ = tiny()
+    m.eval().to(dtype=dtype)
+    b = batch()
+    if not has_masks:
+        b["labels"][b["labels"] == 50] = 7
+        b["target_masks"] = [[], []]
+    prompts = []
+    handle = m.protein_sam.register_forward_hook(
+        lambda mod, args, out: prompts.append((args[2].clone(), out["mask_probs"].clone())))
+    try:
+        expected = m(**b, use_cache=False)
+        actual = diag.diagnostic_forward(m, b)
+    finally:
+        handle.remove()
+    for key in ("ce_loss", "position_loss"):
+        torch.testing.assert_close(actual[key], expected[key], atol=0, rtol=0)
+    torch.testing.assert_close(prompts[0], prompts[1], rtol=0, atol=0)
+    torch.testing.assert_close(actual["first_logits"], expected.logits[[0, 2]].float(), atol=0, rtol=0)
+    assert actual["first_labels"].tolist() == [9, 51]
+    labels = b["labels"][b["labels"] != -100]
+    per_token = torch.nn.functional.cross_entropy(expected.logits.float(), labels, reduction="none")
+    torch.testing.assert_close(actual["sample_ce"], torch.stack((per_token[:2].mean(), per_token[2:].mean())))
+    if has_masks:
+        torch.testing.assert_close(actual["mask_probs"], prompts[0][1])
+        assert actual["rows"].tolist() == [1, 1]
+    else:
+        assert actual["position_loss"].item() == 0
+
+
+def test_diag_decision_and_paired_ce():
+    ids = (3, 1, 2)
+    out = dict(first_logits=torch.tensor([[0., 0., 0., 1.], [0., 1., 2., 0.], [0., 1., 1., 2.]]),
+               first_labels=torch.tensor(ids))
+    scores = diag.first_scores(out, ids, [0, 1, 2])
+    assert scores[0] == pytest.approx(math.log(2) - 1)
+    assert scores[1] == pytest.approx(math.log(math.exp(1) + math.exp(2)))
+    with pytest.raises(ValueError, match="first supervised"):
+        diag.first_scores(out, ids, [1, 0, 2])
+    data = [(diag.POS, 2), (diag.POS, 0), (diag.HARD, 2), (diag.HARD, -1), (diag.EASY, -2)]
+    rows = [dict(task=t, real=dict(score_pos=s, ce_loss=1.), wrong_protein=dict(ce_loss=1. + .1 * s))
+            for t, s in data]
+    rows[0]["shifted_ref"] = dict(ce_loss=2)
+    d = diag.classification(rows, "real")
+    assert d["accuracy"] == 3 / 5 and d["recall"] == d["tnr_hard"] == .5 and d["tnr_easy"] == 1
+    assert d["auroc_hard"] == .625 and d["auroc_easy"] == 1 and d["auroc"] == .75
+    assert diag.auroc([1], []) is None
+    p = diag.paired(rows, "wrong_protein")
+    assert p["n"] == 5 and p["delta"] == pytest.approx(.02) and p["win_rate"] == .4
+    assert diag.paired(rows, "shifted_ref") == dict(n=1, real=1., ablated=2., delta=1., win_rate=1.)
+
+
+def test_diag_localization_matches_stage0():
+    probs = torch.tensor([[.5, .8, .7, .9], [.4, .5, .7, .2], [.5, .9, .9, .1]])
+    valid = torch.arange(4) < torch.tensor([2, 4, 1])[:, None]
+    truth = torch.tensor([[1, 0, 0, 0], [0, 1, 0, 1], [1, 0, 0, 0]]).bool()
+    flags = torch.tensor([[1, 1, 0, 0], [1, 0, 1, 1], [1, 1, 1, 0]]).bool()
+    model = torch.nn.Identity()
+    model.forward = lambda *a, **kw: dict(mask_probs=probs, mask_predictions=probs >= .5)
+    stage0 = evaluate(model, [(probs, valid, probs, truth, flags, torch.full((3,), -1))], torch.device("cpu"))
+    results = diag.mask_metrics(probs, valid, truth)
+    rows = [dict(targets=[dict(groups=[g for g, use in zip(diag.GROUPS, group) if use], real=stats)
+                          for stats, group in zip(results, flags)])]
+    actual = diag.localization(rows, "real")
+    for name in diag.GROUPS:
+        for key in ("n", "F1", "IoU"):
+            assert actual[name][key] == pytest.approx(stage0[name][key])
+    assert actual["Overall"]["prob_std"] == pytest.approx(stage0["prob_std"])
+    assert actual["1-5 aa"]["prob_std"] == pytest.approx(.15)
+    assert actual["Overall"]["n_std"] == 2
+    assert diag.target_groups(dict(spans=[[2, 4], [8, 9]], ft_type="site")) == list(diag.GROUPS[:3])
+    assert diag.target_groups(dict(spans=[[0, 100]], ft_type="domain")) == ["Overall", "long_domain"]
+
+
+def test_diag_generation_format_and_unmatched_masks():
+    assert diag.format_ok(diag.REF, "Functional description.", 0, 0)
+    assert not diag.format_ok(diag.REF, "<protein_seq>", 0, 0)
+    assert diag.format_ok(diag.HARD, REJECTION, 0, 0)
+    assert not diag.format_ok(diag.EASY, "No", 0, 0)
+    assert diag.format_ok(diag.POS, "The match is <frag_position>.", 1, 1)
+    assert not diag.format_ok(diag.POS, "The match is <frag_position>.", 1, 2)
+    text = "1. <region_start>site <frag_position><region_end>"
+    assert diag.format_ok(diag.DIS, text, 1, 2)
+    assert not diag.format_ok(diag.DIS, text + "<region_start>", 1, 1)
+    assert not diag.format_ok(diag.DIS, text.replace("site", ""), 1, 1)
+    m = torch.tensor([True, False])
+    record = diag.generation_record(tiny_tok(), dict(task=diag.POS, targets=[dict(spans=[[9, 10]])] * 2),
+                                    dict(target_masks=[m, m], position_ref=None, answer="answer"),
+                                    "The match is <frag_position>.",
+                                    [dict(mask=m, absolute_spans=[(9, 10)])])
+    assert record["mask_f1"] == record["mask_iou"] == .5 and not record["format_ok"]
+
+
+def test_diag_split_guard(monkeypatch):
+    with pytest.raises(AssertionError):
+        diag.validation_data(None, None, None, 8, split="train")
+    def unsafe(root, split, task):
+        assert split == "val"
+        yield dict(split=split, task=task, is_temporal_new=True)
+    monkeypatch.setattr(diag, "task_rows", unsafe)
+    with pytest.raises(AssertionError):
+        diag.validation_data(None, None, None, 8)
+
+
+def diagnostic_fixture(root):
+    import gzip
+    from tokenizers import pre_tokenizers
+    base, stage1, store = root / "base", root / "stage1", root / "esm"
+    base.mkdir()
+    stage1.mkdir()
+    mock_checkpoint(base)
+    words = ["[PAD]", "[EOS]", "[UNK]", "No", "The", "There", "site", "role"]
+    vocab = {word: i for i, word in enumerate(words + [str(j) for j in range(8, 48)])}
+    engine = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    engine.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=engine, pad_token="[PAD]", eos_token="[EOS]",
+                                  unk_token="[UNK]")
+    tok.chat_template = "{{ messages[0]['content'] }}"
+    tok.save_pretrained(base)
+    m = ProteinQwen35ForCausalLM.from_qwen35_pretrained(base, tok)
+    stage0 = root / "best.pt"
+    m.protein_sam.save_model(stage0)
+    torch.save(m.extract_non_lora_state_dict(), stage1 / "non_lora_trainables.pt")
+    (stage1 / "run_stage1_align_v2.log").write_text(
+        "{'loss':1.2,'ce_loss':0.7,'position_loss':0.1,'grad_norm':'1e-2'}\n")
+    with ESMFeatureStoreWriter(store, 16) as writer:
+        for task in ("referring", "grounding", "discovery"):
+            (root / task).mkdir()
+            with gzip.open(root / task / "val.jsonl.gz", "wt") as f:
+                for i in range(8 if task == "grounding" else 4):
+                    name = f"{task}-{i}"
+                    n = 120 if i == 2 else 13 + i
+                    row = dict(task=task, sample_id=name, split="val", uid=name, length=n,
+                               is_temporal_new=False, homology_tier=diag.TIERS[i % 3])
+                    writer.write(name, torch.randn(n, 16))
+                    spans = [[[1, 2]], [[0, 2], [5, 7]], [[1, 101]], [[1, 7]]][i % 4]
+                    t = dict(instance_id=name, ft_type="domain" if i == 2 else "site",
+                             spans=spans, referring_description="site role")
+                    if task == "referring":
+                        row.update(t)
+                    else:
+                        if task == "grounding":
+                            count = (2 if i == 3 else 1) if i < 4 else 0
+                            row.update(is_positive=i < 4, grounding_query="site",
+                                       negative_type=None if count else diag.HARD if i < 6 else diag.EASY)
+                        else:
+                            count = [1, 2, 3, 5][i]
+                        row["target_instances"] = [t] if count else []
+                        for j in range(1, count):
+                            row["target_instances"].append(dict(t, instance_id=f"{name}-{j}",
+                                                                spans=[[8, 14]] if task == "grounding"
+                                                                else [[7 + j, 8 + j]]))
+                    f.write(json.dumps(row) + "\n")
+    return SimpleNamespace(model_path=base, stage0=stage0, stage1=stage1, data_dir=root,
+                           feature_store=store, output_json=None, seed=42, device="cpu",
+                           batch_size=4, max_seq_len=128)
+
+
+def test_diag_run_diagnostics(tmp_path, capsys, monkeypatch):
+    args = diagnostic_fixture(tmp_path)
+    quotas = {task: {g: 1 if task not in (diag.HARD, diag.EASY) else 2 for g in groups}
+              for task, groups in diag.QUOTAS.items()}
+    calls, forwards = [], []
+    generate = ProteinQwen35ForCausalLM.generate_with_grounding
+    forward = diag.diagnostic_forward
+
+    def check_generation(self, tok, **kw):
+        assert self.config.use_cache and kw["use_cache"] and kw["do_sample"] is False
+        assert "labels" not in kw and "target_masks" not in kw
+        assert kw["input_ids"].shape[0] == 4 and torch.is_inference_mode_enabled()
+        calls.append(kw["max_new_tokens"])
+        return generate(self, tok, **kw)
+
+    def check_forward(model, batch):
+        assert not model.config.use_cache and torch.is_inference_mode_enabled()
+        forwards.append(batch)
+        return forward(model, batch)
+
+    monkeypatch.setattr(ProteinQwen35ForCausalLM, "generate_with_grounding", check_generation)
+    monkeypatch.setattr(diag, "diagnostic_forward", check_forward)
+    report = diag.run_diagnostics(args, quotas=quotas)
+    lines = capsys.readouterr().out.splitlines()
+    assert calls == [96, 64, 48, 256]
+    assert lines[-2:] == ["DIAG_STAGE1_OK", "STAGE1_DIAG_DONE"]
+    assert len(lines[lines.index(diag.summary_lines(report)[0]):]) <= 85
+    output = args.stage1 / "stage1_diagnostics.json"
+    result = json.loads(output.read_bytes())
+    assert result["split"] == "val" and len(result["samples"]) == 16
+    assert len(result["generation"]["samples"]) == 16
+    assert all(r["uid"] != r["donor"]["uid"] for r in result["samples"])
+    assert result["answer_token_ids"] == {"No": 3, "The": 4, "There": 5}
+    metrics = result["metrics"]
+    assert metrics["n_shifted"] == 3
+    assert metrics["grounding"]["Overall"]["real"]["n"] == 8
+    assert metrics["localization"][diag.DIS]["Overall"]["real"]["Overall"]["n"] == 11
+    assert metrics["localization"][diag.POS]["Overall"]["wrong_protein"]["Overall"]["n"] == 5
+    for task, groups in metrics["ce"].items():
+        samples = [r for r in result["samples"] if r["task"] == task]
+        assert groups["Overall"]["wrong_protein"]["real"] == pytest.approx(
+            sum(r["real"]["ce_loss"] for r in samples) / len(samples))
+    assert len(forwards) == 11
+    shifted = forwards.pop(6)
+    reference = forwards[4]
+    assert all(x is not None for x in shifted["position_refs"])
+    for key in ("input_ids", "labels", "protein_features", "protein_attention_mask"):
+        assert torch.equal(reference[key][:3], shifted[key])
+    assert shifted["position_refs"] != reference["position_refs"][:3]
+    for j in range(0, 10, 2):
+        real, wrong = forwards[j:j + 2]
+        for key in ("input_ids", "labels", "attention_mask", "protein_attention_mask"):
+            assert torch.equal(real[key], wrong[key])
+        assert real["position_refs"] == wrong["position_refs"]
+        assert not torch.equal(real["protein_features"], wrong["protein_features"])
+    report["curve"]["bins"] *= 120
+    assert len(diag.summary_lines(report)) <= 85
+    before = output.read_bytes()
+    with pytest.raises(ValueError):
+        diag.write_report(output, dict(invalid=float("nan")))
+    assert output.read_bytes() == before and not list(args.stage1.glob("*.partial"))
