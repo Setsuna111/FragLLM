@@ -11,7 +11,7 @@ import sys
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer, models
 from transformers import AutoTokenizer, PreTrainedTokenizerFast, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
@@ -20,7 +20,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from dataset.swissprot_v2_dataset import (
     DATA, QWEN, SPECIAL_TOKENS, REJECTION, SwissProtV2Dataset, SwissProtV2Collator, bind_tokens,
     choose_window, jitter, task_rows, json_lines, weighted_sampler, weight_for, encode,
-    LengthBucketSampler)
+    LengthBucketSampler, compact, compute_sample_weights, _sampling_weights)
 from models.esm_feature_store import ESMFeatureStore, ESMFeatureStoreWriter
 from models.hierarchical_fragment_adapter import (HierarchicalFragmentAdapter, normalize_spans,
                                                   SpanAwareBlockCompressor, BlockCompressor,
@@ -764,6 +764,56 @@ def test_stage1_gradients_and_optimizer():
         assert state[name].untyped_storage().nbytes() == 5 * 32 * 4
 
 
+def test_disjoint_mask_repulsion_training_only():
+    model, _ = tiny()
+    data = batch()
+    calls = []
+    hook = model.protein_sam.register_forward_hook(lambda m, args, out: calls.append(out))
+    assert model.config.disjoint_mask_repulsion == 0.
+    default = model(**data)
+    assert default.repulsion_loss == 0 and not default.repulsion_loss.requires_grad
+    assert torch.equal(default.loss, default.ce_loss + 5 * default.position_loss)
+    model.config.disjoint_mask_repulsion = .25
+    out = model(**data)
+    assert len(calls) == 2 and out.position_loss is calls[-1]["loss"]
+    probs = calls[-1]["mask_probs"]
+    a, b = probs[:, :2]
+    expected = 2 * (a * b).sum() / (a.sum() + b.sum() + 1e-6)
+    assert out.repulsion_loss > 0
+    torch.testing.assert_close(out.repulsion_loss, expected)
+    torch.testing.assert_close(out.loss, out.ce_loss + 5 * out.position_loss + .25 * expected)
+    probs.retain_grad()
+    out.repulsion_loss.backward()
+    assert probs.grad[:, :2].abs().sum() > 0 and not probs.grad[:, 2:].any()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.protein_sam.parameters())
+
+    for target in (torch.tensor([1, 1]), torch.tensor([0, 0])):
+        nested = model(**{**data, "target_masks": [[], [target, torch.tensor([0, 1])]]})
+        assert nested.repulsion_loss == 0 and nested.position_loss is calls[-1]["loss"]
+        assert torch.equal(nested.loss, nested.ce_loss + 5 * nested.position_loss)
+    model.eval()
+    evaluated = model(**data)
+    hook.remove()
+    assert len(calls) == 5 and evaluated.repulsion_loss == 0
+    assert evaluated.position_loss is calls[-1]["loss"]
+    assert torch.equal(evaluated.loss, evaluated.ce_loss + 5 * evaluated.position_loss)
+
+
+def test_repulsion_averages_pairs_and_masks_padding():
+    from models.protein_qwen35 import _disjoint_mask_repulsion
+    # Three valid pairs for the first protein, one for the second. Padding
+    # overlaps in both truth and predictions, and the last protein is a singleton.
+    truth = torch.tensor([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 0, 0]])
+    valid = torch.tensor([[1, 1, 1], [1, 1, 0], [1, 1, 1]])
+    p = torch.tensor([[.8, .2, .1]] * 3 + [[.1, .1, 1.]] * 2 + [[1., 0., 0.]], requires_grad=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        penalty = _disjoint_mask_repulsion(p, truth, valid, [3, 2, 1], p.sum() * 0)
+    expected = (3 * (2 * .69 / (2.2 + 1e-6)) + 2 * .02 / (.4 + 1e-6)) / 4
+    assert penalty.item() == pytest.approx(expected)
+    penalty.backward()
+    assert not p.grad[3:5, 2].any() and not p.grad[-1].any()
+
+
 def test_slots_shift_and_dummy():
     m, _ = tiny()
     b = batch()
@@ -870,7 +920,69 @@ def test_stage2_lora_merge_and_reload(tmp_path, monkeypatch):
     torch.testing.assert_close(standalone.eval()(**b).loss, model(**b).loss)
 
 
-def test_prenorm_stage2_merge_cli_and_reload(tmp_path, monkeypatch, capsys):
+def test_stage2_distributed_restore_matches_peft(tmp_path, monkeypatch):
+    from peft.utils import save_and_load
+
+    base, tok = tiny()
+    model = configure_stage(base, 2)
+    trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
+    assert any("lora_" in k for k in trainable) and set(base.token_tables) <= set(trainable.values())
+    with torch.no_grad():
+        for p in trainable.values():
+            p.normal_(std=.02)  # Include initially zero LoRA B matrices and biases.
+    expected = {k: p.detach().clone() for k, p in trainable.items()}
+    save_trainables(model, tok, tmp_path)
+
+    def reload():
+        with torch.no_grad():
+            for p in trainable.values():
+                p.zero_()
+        restore_trainables(model, tmp_path)
+        return {k: p.detach().clone() for k, p in trainable.items()}
+
+    reference = reload()
+    assert all(torch.equal(reference[k], expected[k]) for k in trainable)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(save_and_load, "_maybe_shard_state_dict_for_tp",
+                        lambda *args: pytest.fail("DDP must not enter the PEFT TP path"))
+    restored = reload()
+    assert all(torch.equal(restored[k], reference[k]) for k in trainable)
+
+    path = tmp_path / "adapter_model.safetensors"
+    saved = {k: v.clone() for k, v in load_file(path).items()}
+    missing = next(iter(saved))
+    save_file({k: v for k, v in saved.items() if k != missing}, path)
+    with pytest.raises(ValueError, match="lora_"):
+        restore_trainables(model, tmp_path)
+    save_file({**saved, "unexpected.weight": torch.ones(1)}, path)
+    with pytest.raises(ValueError, match="unexpected"):
+        restore_trainables(model, tmp_path)
+
+
+def test_stage2_optimizer_decay_and_learning_rates():
+    base, _ = tiny()
+    model = configure_stage(base, 2)
+    defaults = optimizer_groups(model, 5e-5, 3e-6)
+    assert len(defaults) == 3 and all(g["weight_decay"] == 0 for g in defaults)
+    groups = optimizer_groups(model, 5e-5, 3e-6, weight_decay=.01)
+    assert len(groups) == 5 and all(g["params"] for g in groups)
+    sam, tables = set(base.protein_sam.parameters()), set(base.token_tables)
+    seen = set()
+    for group in groups:
+        for p in group["params"]:
+            assert p not in seen and p.requires_grad
+            seen.add(p)
+            assert group["lr"] == (3e-6 if p in sam else 5e-5)
+            assert group["weight_decay"] == (.01 if p.ndim >= 2 and p not in tables else 0.)
+    assert seen == {p for p in model.parameters() if p.requires_grad}
+    assert tables <= seen and sam <= seen
+    for invalid in (dict(lora_r=0), dict(lora_alpha=0), dict(lora_dropout=1.), dict(lora_dropout=-.1)):
+        with pytest.raises(ValueError):
+            configure_stage(base, 2, **invalid)
+
+
+@pytest.mark.parametrize("lora", [{}, dict(lora_r=64, lora_alpha=128, lora_dropout=.05)])
+def test_prenorm_stage2_merge_cli_and_reload(tmp_path, monkeypatch, capsys, lora):
     import ast
     from scripts import merge_lora_v2
 
@@ -879,7 +991,9 @@ def test_prenorm_stage2_merge_cli_and_reload(tmp_path, monkeypatch, capsys):
     mock_checkpoint(base)
     tok = tiny_tok()
     m = ProteinQwen35ForCausalLM.from_qwen35_pretrained(base, tok, fragment_adapter_arch="prenorm_qknorm")
-    model = configure_stage(m, 2)
+    model = configure_stage(m, 2, **lora)
+    peft = model.peft_config["default"]
+    assert (peft.r, peft.lora_alpha, peft.lora_dropout) == ((64, 128, .05) if lora else (32, 64, .1))
     with torch.no_grad():
         for name, param in model.named_parameters():
             if "lora_B" in name:
@@ -1686,6 +1800,67 @@ def test_real_9b_trainable_budget_without_loading_weights(tok):
         assert count == base + (80_216_064 if stage == 2 else 0)
 
 
+@pytest.mark.parametrize("disc,cap", [(3., 3.6), (4., 4.8)])
+def test_sample_weights_and_bucket_draw(disc, cap):
+    ref = dict(task="referring", length=30, spans=[(0, 1), (4, 6)])
+    neg = dict(task="grounding", is_positive=False, length=40, target_instances=[])
+    item = dict(ft_type="binding site", spans=[(0, 20)])
+    discovery = dict(task="discovery", length=50, target_instances=[item])
+    types = ("domain", "repeat", "short sequence motif", "region of interest", "zinc finger region")
+    rows = [ref, dict(ref, ligand_id="CHEBI:1"), dict(ref, ligand_name="ATP"),
+            dict(neg, is_positive=True, negative_type="hard_same_family", target_instances=[item]),
+            dict(neg, negative_type="hard_same_family"), dict(neg, negative_type="easy_cross_family"),
+            neg, discovery, dict(discovery, target_instances=[item] * 3)]
+    rows.extend(dict(discovery, target_instances=[dict(item, ft_type=ft)]) for ft in types)
+    rows = [compact(r) for r in rows]
+    assert "ligand_name" not in rows[0] and "negative_type" not in rows[0]
+    assert compute_sample_weights(rows) is None
+    assert compute_sample_weights(rows, task_weights={"discovery": 1.}) is None
+    legacy = _sampling_weights(rows)
+    assert compute_sample_weights(rows, balanced_sampling=True) == legacy
+    options = dict(task_weights={"discovery": disc}, ligand_boost=1.8, hard_neg_boost=1.8,
+                   easy_neg_boost=1.3, discovery_complex_boost=1.2, max_weight=cap)
+    weights = compute_sample_weights(rows, **options)
+    assert weights == [1., 1.8, 1.8, 1., 1.8, 1.3, 1.3, disc] + [min(cap, disc * 1.2)] * 6
+    both = compute_sample_weights(rows, balanced_sampling=True, **options)
+    assert both == [min(cap, w * old) for w, old in zip(weights, legacy)]
+    assert compute_sample_weights(rows, **{**options, "max_weight": 2.}) == [min(2., w) for w in weights]
+    assert compute_sample_weights(rows, task_weights={"referring": 2., "grounding": .5},
+                                  ligand_boost=1.8, hard_neg_boost=1.8)[:5] == [2., 3.6, 3.6, .5, .9]
+
+    kwargs = dict(max_seq_len=2048, micro_batch=2, world=2, grad_accum=2, length_bucket_mult=2, seed=73)
+    assert LengthBucketSampler(rows, sample_weights=[], **kwargs).weights is None
+    assert LengthBucketSampler(rows, balanced_sampling=True, sample_weights=[], **kwargs).weights.tolist() == legacy
+    for supplied in (weights, torch.tensor(weights, dtype=torch.double)):
+        sampler = LengthBucketSampler(rows, balanced_sampling=True, sample_weights=supplied, **kwargs)
+        assert sampler.weights.tolist() == weights
+        draws = []
+        for epoch in (0, 1, 0):
+            sampler.set_epoch(epoch)
+            draws.append(list(sampler))
+            expected = torch.multinomial(sampler.weights, len(rows), replacement=True,
+                                         generator=torch.Generator().manual_seed(73 + epoch))
+            assert len(draws[-1]) == len(rows) and sorted(draws[-1]) == sorted(expected.tolist())
+            plain = weighted_sampler(rows, torch.Generator().manual_seed(73), sample_weights=supplied)
+            plain.set_epoch(epoch)
+            assert list(plain) == expected.tolist()
+        assert draws[0] == draws[2] and draws[0] != draws[1]
+
+
+def test_sample_weights_reject_invalid_factors_and_products():
+    rows = [dict(task="referring", ligand_id="X")]
+    for option in ("ligand_boost", "hard_neg_boost", "easy_neg_boost", "discovery_complex_boost",
+                   "task_weights", "max_weight"):
+        for bad in (-1., float("inf"), float("nan"), 0.):
+            if option == "max_weight" and bad == 0.:
+                continue
+            with pytest.raises(ValueError):
+                compute_sample_weights(rows, **{option: {"referring": bad} if option == "task_weights" else bad})
+    for extreme in (1e300, 1e-300):
+        with pytest.raises(ValueError):
+            compute_sample_weights(rows, task_weights={"referring": extreme}, ligand_boost=extreme)
+
+
 def test_balanced_sampling_and_rank_sharding(tmp_path):
     from accelerate.data_loader import BatchSamplerShard
     from torch.utils.data import BatchSampler, WeightedRandomSampler
@@ -1896,7 +2071,12 @@ def test_eval_and_save_intervals(tmp_path):
 
 
 @pytest.mark.parametrize("option, value", [("--save-steps", "-1"), ("--save-total-limit", "0"),
-                                           ("--save-total-limit", "-1"), ("--fragment-adapter-arch", "bad")])
+                                           ("--save-total-limit", "-1"), ("--fragment-adapter-arch", "bad"),
+                                           ("--epochs", "0"), ("--weight-decay", "-1"),
+                                           ("--lora-r", "0"), ("--lora-alpha", "-1"),
+                                           ("--lora-dropout", "1"), ("--disjoint-mask-repulsion", "nan"),
+                                           ("--position-loss-weight", "0"), ("--max-sample-weight", "-1"),
+                                           ("--discovery-weight", "inf"), ("--ligand-boost", "0")])
 def test_invalid_stage1_options(tmp_path, monkeypatch, capsys, option, value):
     from scripts import train_fragllm_v2 as train
     monkeypatch.setattr(sys, "argv", ["train", "--stage", "1", "--output-dir", str(tmp_path),
@@ -2059,6 +2239,60 @@ def test_stage1_frequent_save_resume_and_best_export(tmp_path, monkeypatch, max_
     assert exported.keys() == selected.keys() == final.keys()
     assert all(torch.equal(exported[k], selected[k]) for k in selected)
     assert any(not torch.equal(exported[k], final[k]) for k in final)
+
+
+def test_stage2_cli_weighted_training_and_repulsion_logs(tmp_path, capsys, monkeypatch):
+    from scripts import train_fragllm_v2 as train
+
+    base, stage1, output = tmp_path / "base", tmp_path / "stage1", tmp_path / "output"
+    base.mkdir()
+    mock_checkpoint(base)
+    tiny_tok().save_pretrained(base)
+    m, tok = tiny()
+    save_trainables(configure_stage(m, 1), tok, stage1)
+
+    class TinyRows(BucketRows):
+        def __init__(self, *args, **kwargs):
+            self.rows = [dict(task="referring", length=4, ligand_name="ATP"),
+                         dict(task="grounding", length=4, is_positive=False, negative_type="hard_same_family"),
+                         dict(task="discovery", length=4, target_instances=[dict(ft_type="domain")])]
+
+        def __getitem__(self, i):
+            return batch()
+
+    class TrialTrainer(FragTrainer):
+        def train(self, **kwargs):
+            assert self.args.num_train_epochs == 2.5
+            assert self._get_train_sampler().weights.tolist() == [1.8, 1.8, 4.8]
+            assert self.model.peft_config["default"].r == 64
+            assert self.model.config.position_loss_weight == 2.5
+            assert self.model.config.disjoint_mask_repulsion == .25
+            assert [g["weight_decay"] for g in self.create_optimizer().param_groups] == [.01, 0., .01, 0., 0.]
+            result = super().train(**kwargs)
+            step, = (r for r in self.state.log_history if "loss" in r)
+            assert step["repulsion_loss"] > 0
+            metric, = (r for r in self.state.log_history if "eval_loss" in r)
+            assert "eval_repulsion_loss" not in metric
+            assert metric["eval_loss"] == pytest.approx(metric["eval_ce_loss"] + 2.5 * metric["eval_position_loss"])
+            return result
+
+    monkeypatch.setattr(train, "SwissProtV2Dataset", TinyRows)
+    monkeypatch.setattr(train, "SwissProtV2Collator", lambda tok: lambda items: items[0])
+    monkeypatch.setattr(train, "TrainingArguments", lambda **kw: TrainingArguments(
+        **{**kw, "use_cpu": True, "logging_steps": 1}))
+    monkeypatch.setattr(train, "FragTrainer", TrialTrainer)
+    monkeypatch.setattr(sys, "argv", [
+        "train", "--stage", "2", "--stage1", str(stage1), "--model-path", str(base),
+        "--output-dir", str(output), "--feature-store", "unused", "--deepspeed", "none",
+        "--grad-accum", "1", "--workers", "0", "--max-steps", "1", "--epochs", "2.5",
+        "--lora-r", "64", "--lora-alpha", "128", "--lora-dropout", ".05", "--weight-decay", ".01",
+        "--position-loss-weight", "2.5", "--disjoint-mask-repulsion", ".25", "--ligand-boost", "1.8",
+        "--hard-neg-boost", "1.8", "--discovery-weight", "4", "--discovery-complex-boost", "1.2",
+        "--max-sample-weight", "4.8"])
+    train.main()
+    assert capsys.readouterr().out.count("effective_task_shares referring=") == 1
+    saved = ProteinQwen35Config.from_pretrained(output, local_files_only=True)
+    assert saved.disjoint_mask_repulsion == .25 and saved.position_loss_weight == 2.5
 
 
 def test_stage1_component_logs_optimizer_and_summary(tmp_path, capsys, monkeypatch):

@@ -82,7 +82,8 @@ class ProteinQwen35Config(Qwen3_5TextConfig):
 
     def __init__(self, esm_dim=2560, adapter_dim=2048, adapter_dropout=.1,
                  sam_intermediate=1280, protein_heads=8, ce_loss_weight=1.,
-                 position_loss_weight=5., fragment_adapter_arch="default", **kwargs):
+                 position_loss_weight=5., fragment_adapter_arch="default",
+                 disjoint_mask_repulsion: float = 0.0, **kwargs):
         if fragment_adapter_arch not in FRAGMENT_ADAPTER_ARCHS:
             raise ValueError(f"Invalid fragment_adapter_arch: {fragment_adapter_arch!r}")
         kwargs.pop("model_type", None)
@@ -92,6 +93,33 @@ class ProteinQwen35Config(Qwen3_5TextConfig):
         self.protein_heads = protein_heads
         self.fragment_adapter_arch = fragment_adapter_arch
         self.ce_loss_weight, self.position_loss_weight = ce_loss_weight, position_loss_weight
+        self.disjoint_mask_repulsion = disjoint_mask_repulsion
+
+
+def _disjoint_mask_repulsion(mask_probs, truth, valid, counts, pos):
+    """Mean soft Dice over all disjoint, nonempty within-protein pairs in this batch."""
+    # nonzero() and boolean indexing enumerate rows in batch order, just like
+    # the stacked targets. Split by the checked counts without syncing CUDA.
+    total, pairs = pos * 0., pos.new_zeros((), dtype=torch.long)
+    with torch.autocast(device_type=mask_probs.device.type, enabled=False):
+        start = 0
+        for b, count in enumerate(counts):
+            idx = slice(start, start + count)
+            start += count
+            if count < 2:
+                continue
+            v = valid[b].bool()
+            p = mask_probs[idx].float() * v
+            t = (truth[idx] > .5) & v
+            has_pos = t.any(dim=1)
+            binary = t.float()
+            disjoint = ((binary @ binary.T) == 0) & has_pos[:, None] & has_pos[None, :]
+            disjoint = disjoint.triu(diagonal=1)
+            mass = p.sum(-1, keepdim=True)
+            overlap = 2. * (p @ p.T) / (mass + mass.T + 1e-6)
+            total = total + overlap.masked_fill(~disjoint, 0.).sum()
+            pairs = pairs + disjoint.sum()
+    return total / pairs.clamp_min(1)
 
 
 def text_config(path):
@@ -297,7 +325,8 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
         which = y == self.config.frag_position_id
         if target_masks is None:
             target_masks = [[] for _ in range(len(x))]
-        assert which.sum(1).tolist() == [len(t) for t in target_masks], "frag_position/target mismatch"
+        counts = [len(t) for t in target_masks]
+        assert which.sum(1).tolist() == counts, "frag_position/target mismatch"
         rows = which.nonzero()[:, 0]
         if len(rows):
             width = protein_attention_mask.size(1)
@@ -307,15 +336,24 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
                 for m in masks:
                     assert len(m) == n
                     truth.append(F.pad(m.to(x.device), (0, width - n)))
-            pos = self.protein_sam(protein_features[rows], protein_attention_mask[rows],
-                                   h[which], torch.stack(truth))["loss"]
+            truth_stack = torch.stack(truth)
+            sam = self.protein_sam(protein_features[rows], protein_attention_mask[rows],
+                                   h[which], truth_stack)
+            pos = sam["loss"]
         else:
             dummy = self.protein_sam(protein_features[:1, :1], protein_attention_mask[:1, :1],
                                      hidden[:1, 0])
             pos = dummy["mask_logits"].float().sum() * 0.
         loss = self.config.ce_loss_weight * ce + self.config.position_loss_weight * pos
+        strength = getattr(self.config, "disjoint_mask_repulsion", 0.)
+        repulsion = pos.detach() * 0.
+        if self.training and strength > 0 and len(rows) > 1:
+            repulsion = _disjoint_mask_repulsion(sam["mask_probs"], truth_stack,
+                                                 protein_attention_mask, counts, pos)
+            loss = loss + strength * repulsion
         out = CausalLMOutputWithPast(loss=loss, logits=logits)
         out["ce_loss"], out["position_loss"] = ce, pos
+        out["repulsion_loss"] = repulsion
         return out
 
     @torch.no_grad()

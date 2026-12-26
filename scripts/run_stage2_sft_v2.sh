@@ -29,6 +29,7 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREAD
 export SAFETENSORS_FAST_GPU=1 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export DS_IGNORE_CUDA_DETECTION=1 DS_SKIP_CUDA_CHECK=1
 mkdir -p "$CKPT_DIR" "$HF_HOME" "$TORCH_HOME" "$TRITON_CACHE_DIR" "$XDG_CACHE_HOME"
+export DONE_MARKER="${FRAGLLM_DONE_MARKER:-STAGE2_SFT_DONE}"
 NGPUS="${FRAGLLM_NUM_GPUS:-4}"
 [[ "$NGPUS" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid GPU count: $NGPUS" >&2; exit 1; }
 exec > >(tee -a "$CKPT_DIR/run_stage2_sft_v2.log") 2>&1
@@ -43,6 +44,17 @@ echo "Stage 2 python=$PY gpus=$NGPUS output=$CKPT_DIR"
     --grad-accum "${FRAGLLM_GRAD_ACCUM:-4}" --workers "${FRAGLLM_WORKERS:-4}" \
     --lr "${FRAGLLM_LR:-5e-5}" --sam-lr "${FRAGLLM_SAM_LR:-1e-5}" \
     --length-bucket-mult "${FRAGLLM_LENGTH_BUCKET_MULT:-32}" --seed "${FRAGLLM_SEED:-42}" \
+    --epochs "${FRAGLLM_EPOCHS:-3}" --lora-r "${FRAGLLM_LORA_R:-32}" \
+    --lora-alpha "${FRAGLLM_LORA_ALPHA:-64}" --lora-dropout "${FRAGLLM_LORA_DROPOUT:-0.1}" \
+    --weight-decay "${FRAGLLM_WEIGHT_DECAY:-0.0}" --position-loss-weight "${FRAGLLM_POS_LOSS_WEIGHT:-5.0}" \
+    --disjoint-mask-repulsion "${FRAGLLM_DISJOINT_MASK_REPULSION:-0.0}" \
+    --patience "${FRAGLLM_PATIENCE:-2}" --save-steps "${FRAGLLM_SAVE_STEPS:-0}" \
+    --save-total-limit "${FRAGLLM_SAVE_TOTAL_LIMIT:-3}" \
+    --referring-weight "${FRAGLLM_REF_WEIGHT:-1.0}" --grounding-weight "${FRAGLLM_GRD_WEIGHT:-1.0}" \
+    --discovery-weight "${FRAGLLM_DISC_WEIGHT:-1.0}" --ligand-boost "${FRAGLLM_LIGAND_BOOST:-1.0}" \
+    --hard-neg-boost "${FRAGLLM_HARD_NEG_BOOST:-1.0}" --easy-neg-boost "${FRAGLLM_EASY_NEG_BOOST:-1.0}" \
+    --discovery-complex-boost "${FRAGLLM_DISC_COMPLEX_BOOST:-1.0}" \
+    --max-sample-weight "${FRAGLLM_MAX_SAMPLE_WEIGHT:-0.0}" \
     --resume -- \
     "$PY" -u scripts/merge_lora_v2.py --model-path "$MODEL_PATH" --checkpoint "$CKPT_DIR" \
     --output-dir "$MERGED_DIR" --device "${FRAGLLM_MERGE_DEVICE:-cuda}" --check <<'PYTHON' &
@@ -182,7 +194,7 @@ for name in stage2_files:
 print(f"merged_dir={merged} weight_files={len(weights)} weight_bytes={sum(p.stat().st_size for p in weights)}")
 for name in ("config.json", "tokenizer.json", ".merge_verified"):
     print(f"merged/{name} bytes={(merged / name).stat().st_size}")
-print("STAGE2_SFT_DONE", flush=True)
+print(os.environ["DONE_MARKER"], flush=True)
 PYTHON
 SUP_PID=$!
 trap 'kill -TERM "$SUP_PID" 2>/dev/null || true; wait "$SUP_PID" 2>/dev/null || true; exec >&- 2>&-; wait "$TEE_PID" 2>/dev/null || true; exit 143' TERM INT

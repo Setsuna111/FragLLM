@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 from dataset.swissprot_v2_dataset import (DATA, QWEN, default_data_dir, default_qwen_path,
                                          SwissProtV2Dataset, SwissProtV2Collator, weighted_sampler,
-                                         LengthBucketSampler, SPECIAL_TOKENS)
+                                         LengthBucketSampler, SPECIAL_TOKENS, TASKS, compute_sample_weights)
 from models.esm_feature_store import _publish
 from models.hierarchical_fragment_adapter import FRAGMENT_ADAPTER_ARCHS
 from models.protein_qwen35 import ProteinQwen35Config, ProteinQwen35ForCausalLM
@@ -93,7 +93,13 @@ def backbone(model):
     return model.get_base_model() if isinstance(model, PeftModel) else model
 
 
-def configure_stage(model, stage):
+def configure_stage(model, stage, *, lora_r=32, lora_alpha=64, lora_dropout=0.1):
+    if not isinstance(lora_r, int) or lora_r < 1:
+        raise ValueError("lora_r must be a positive integer")
+    if not math.isfinite(lora_alpha) or lora_alpha <= 0:
+        raise ValueError("lora_alpha must be finite and positive")
+    if not 0 <= lora_dropout < 1:
+        raise ValueError("lora_dropout must be in [0, 1)")
     model.requires_grad_(False)
     model.config.use_cache = False
     result = model
@@ -104,8 +110,9 @@ def configure_stage(model, stage):
         expected = sum(7 if kind == "full_attention" else 6 for kind in model.config.layer_types)
         if len(paths) != expected:
             raise ValueError(f"unexpected LoRA coverage {len(paths)} vs {expected}")
-        result = get_peft_model(model, LoraConfig(r=32, lora_alpha=64, lora_dropout=.1,
-                                target_modules=paths, task_type="CAUSAL_LM", bias="none"))
+        result = get_peft_model(model, LoraConfig(
+            r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
+            target_modules=paths, task_type="CAUSAL_LM", bias="none"))
     elif stage != 1:
         raise ValueError(stage)
     for name in model.extra_modules:
@@ -114,7 +121,9 @@ def configure_stage(model, stage):
     return result
 
 
-def optimizer_groups(model, lr, sam_lr):
+def optimizer_groups(model, lr, sam_lr, weight_decay=0.0):
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("weight_decay must be finite and non-negative")
     base = backbone(model)
     sam = set(base.protein_sam.parameters())
     tables = set(base.token_tables)
@@ -122,9 +131,15 @@ def optimizer_groups(model, lr, sam_lr):
                                    for w in tables)
     assert not any(layer.base_weight.requires_grad for layer in (base.model.embed_tokens, base.lm_head))
     other = [p for p in model.parameters() if p.requires_grad and p not in tables and p not in sam]
-    return [dict(params=other, lr=lr, weight_decay=0.),
-            dict(params=list(base.protein_sam.parameters()), lr=sam_lr, weight_decay=0.),
-            dict(params=list(base.token_tables), lr=lr, weight_decay=0.)]
+    groups = []
+    # Keep the original ordering and group boundaries for existing AdamW/ZeRO checkpoints.
+    for params, rate in ((other, lr), (list(base.protein_sam.parameters()), sam_lr)):
+        if weight_decay > 0:
+            groups.append(dict(params=[p for p in params if p.ndim >= 2], lr=rate, weight_decay=weight_decay))
+            params = [p for p in params if p.ndim < 2]
+        groups.append(dict(params=params, lr=rate, weight_decay=0.))
+    groups.append(dict(params=list(base.token_tables), lr=lr, weight_decay=0.))
+    return [g for g in groups if g["params"]]
 
 
 def save_trainables(model, tokenizer, directory):
@@ -144,7 +159,17 @@ def restore_trainables(model, directory):
     backbone(model).load_non_lora(state)
     if isinstance(model, PeftModel):
         weights = load_file(path / "adapter_model.safetensors")
-        status = set_peft_model_state_dict(model, weights)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            # DDP/ZeRO-2 replicate the full linear LoRA weights. PEFT 0.19.1
+            # imports the removed EmbeddingParallel even without a TP plan.
+            # save_pretrained omits the default adapter name in A/B keys.
+            keys = {name.replace(".default.weight", ".weight"): name
+                    for name, _ in model.named_parameters() if "lora_" in name}
+            if weights.keys() != keys.keys():
+                raise ValueError((sorted(keys.keys() - weights.keys()), sorted(weights.keys() - keys.keys())))
+            status = model.load_state_dict({keys[k]: v for k, v in weights.items()}, strict=False)
+        else:
+            status = set_peft_model_state_dict(model, weights)
         missing = [k for k in status.missing_keys if "lora_" in k]
         if missing or status.unexpected_keys:
             raise ValueError((missing, status.unexpected_keys))
@@ -152,20 +177,23 @@ def restore_trainables(model, directory):
 
 class FragTrainer(Trainer):
     """Trainer keeps optimizer/RNG/scheduler or DeepSpeed checkpoints separately."""
-    def __init__(self, *args, sam_lr, balanced_sampling=False, length_bucket_mult=0, **kwargs):
+    def __init__(self, *args, sam_lr, balanced_sampling=False, length_bucket_mult=0,
+                 sample_weights=None, **kwargs):
         if length_bucket_mult < 0:
             raise ValueError("length_bucket_mult must be non-negative")
         super().__init__(*args, **kwargs)
         self.sam_lr = sam_lr
         self.balanced_sampling = balanced_sampling
+        self.sample_weights = sample_weights
         self.length_bucket_mult = length_bucket_mult
         self.model_accepts_loss_kwargs = False
-        self._train_parts = torch.zeros(3, device=self.args.device, dtype=torch.float64)
+        log_repulsion = getattr(self.model.config, "disjoint_mask_repulsion", 0.) > 0
+        self._train_parts = torch.zeros(4 if log_repulsion else 3, device=self.args.device, dtype=torch.float64)
         self._eval_parts = None
         self._pending_parts = {}
 
     def _get_train_sampler(self, train_dataset=None):
-        if not self.length_bucket_mult and not self.balanced_sampling:
+        if not self.length_bucket_mult and not self.balanced_sampling and self.sample_weights is None:
             return super()._get_train_sampler(train_dataset)
         train = self.train_dataset if train_dataset is None else train_dataset
         # Each rank draws the same global stream. Accelerate shards its batches
@@ -175,8 +203,10 @@ class FragTrainer(Trainer):
             return LengthBucketSampler(
                 train.rows, max_seq_len=train.width, micro_batch=self.args.per_device_train_batch_size,
                 world=self.args.world_size, grad_accum=self.args.gradient_accumulation_steps,
-                length_bucket_mult=self.length_bucket_mult, seed=seed, balanced_sampling=self.balanced_sampling)
-        return weighted_sampler(train.rows, generator=torch.Generator().manual_seed(seed))
+                length_bucket_mult=self.length_bucket_mult, seed=seed, balanced_sampling=self.balanced_sampling,
+                sample_weights=self.sample_weights)
+        return weighted_sampler(train.rows, generator=torch.Generator().manual_seed(seed),
+                                sample_weights=self.sample_weights)
 
     def _run_epoch(self, model, epoch, train_dataloader, **kwargs):
         # Accelerate 1.16 cannot forward set_epoch through both SkipBatchSampler
@@ -194,6 +224,8 @@ class FragTrainer(Trainer):
             parts[0] += outputs["ce_loss"].detach()
             parts[1] += outputs["position_loss"].detach()
             parts[2] += 1
+            if len(parts) == 4 and "repulsion_loss" in outputs:
+                parts[3] += outputs["repulsion_loss"].detach()
         return (loss, outputs) if return_outputs else loss
 
     @staticmethod
@@ -201,10 +233,13 @@ class FragTrainer(Trainer):
         # Reduce sums and micro-step count together, including ranks with no observations.
         if torch.distributed.is_initialized():
             torch.distributed.all_reduce(parts)
-        ce, position, count = parts.tolist()
+        ce, position, count, *repulsion = parts.tolist()
         if not count:
             return {}
-        return {prefix + "ce_loss": ce / count, prefix + "position_loss": position / count}
+        means = {prefix + "ce_loss": ce / count, prefix + "position_loss": position / count}
+        if repulsion:
+            means[prefix + "repulsion_loss"] = repulsion[0] / count
+        return means
 
     def _maybe_log_save_evaluate(self, *args, **kwargs):
         # Same all-rank condition as Trainer's nested_gather of the total loss.
@@ -223,7 +258,7 @@ class FragTrainer(Trainer):
 
     def evaluation_loop(self, dataloader, description, prediction_loss_only=None, ignore_keys=None,
                         metric_key_prefix="eval"):
-        self._eval_parts = torch.zeros_like(self._train_parts)
+        self._eval_parts = self._train_parts.new_zeros(3)
         try:
             output = super().evaluation_loop(dataloader, description, prediction_loss_only,
                                              ignore_keys, metric_key_prefix)
@@ -234,7 +269,7 @@ class FragTrainer(Trainer):
 
     def create_optimizer(self, model=None):
         if self.optimizer is None:
-            groups = optimizer_groups(self.model, self.args.learning_rate, self.sam_lr)
+            groups = optimizer_groups(self.model, self.args.learning_rate, self.sam_lr, self.args.weight_decay)
             self.optimizer = torch.optim.AdamW(groups, lr=self.args.learning_rate,
                                                betas=(0.9, 0.98), eps=1e-6, foreach=False)
         return self.optimizer
@@ -331,6 +366,15 @@ def audit_stage1(directory, expected_params=None):
     return summary
 
 
+def log_task_shares(rows, weights):
+    totals = dict.fromkeys(TASKS, 0.)
+    for row, weight in zip(rows, weights, strict=True):
+        totals[row["task"]] += weight
+    total = sum(totals.values())
+    print("effective_task_shares", *(f"{task}={value / total:.6%}" for task, value in totals.items()),
+          flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stage", required=True, type=int, choices=(1, 2))
@@ -348,6 +392,21 @@ def main():
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--sam-lr", type=float)
+    p.add_argument("--epochs", type=float, help="default: 1 for Stage 1, 3 for Stage 2")
+    p.add_argument("--lora-r", type=int, default=32)
+    p.add_argument("--lora-alpha", type=int, default=64)
+    p.add_argument("--lora-dropout", type=float, default=0.1)
+    p.add_argument("--weight-decay", type=float, default=0.0)
+    p.add_argument("--position-loss-weight", type=float)
+    p.add_argument("--disjoint-mask-repulsion", type=float, default=0.0)
+    p.add_argument("--referring-weight", type=float, default=1.0)
+    p.add_argument("--grounding-weight", type=float, default=1.0)
+    p.add_argument("--discovery-weight", type=float, default=1.0)
+    p.add_argument("--ligand-boost", type=float, default=1.0)
+    p.add_argument("--hard-neg-boost", type=float, default=1.0)
+    p.add_argument("--easy-neg-boost", type=float, default=1.0)
+    p.add_argument("--discovery-complex-boost", type=float, default=1.0)
+    p.add_argument("--max-sample-weight", type=float, default=0.0)
     p.add_argument("--length-bucket-mult", type=int, default=32, help="global batches per bucket (0 disables)")
     p.add_argument("--balanced-sampling", action="store_true",
                    help="upweight short and discontinuous sites in training (with replacement)")
@@ -361,6 +420,20 @@ def main():
     p.add_argument("--local_rank", "--local-rank", type=int, default=-1)
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
+    if a.epochs is None:
+        a.epochs = 1.0 if a.stage == 1 else 3.0
+    for key in ("epochs", "lora_r", "lora_alpha", "position_loss_weight", "referring_weight",
+                "grounding_weight", "discovery_weight", "ligand_boost", "hard_neg_boost",
+                "easy_neg_boost", "discovery_complex_boost"):
+        value = getattr(a, key)
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            p.error(f"--{key.replace('_', '-')} must be finite and positive")
+    for key in ("weight_decay", "disjoint_mask_repulsion", "max_sample_weight"):
+        value = getattr(a, key)
+        if not math.isfinite(value) or value < 0:
+            p.error(f"--{key.replace('_', '-')} must be finite and non-negative")
+    if not 0 <= a.lora_dropout < 1:
+        p.error("--lora-dropout must be in [0, 1)")
     if a.length_bucket_mult < 0:
         p.error("--length-bucket-mult must be non-negative")
     if a.save_steps < 0:
@@ -380,18 +453,30 @@ def main():
             model.protein_sam.load_state_dict(ProteinSAMV2.load_model(a.stage0).state_dict())
         else:
             restore_trainables(model, a.stage1)
-    model = configure_stage(model, a.stage)
+    if a.position_loss_weight is not None:
+        model.config.position_loss_weight = a.position_loss_weight
+    model.config.disjoint_mask_repulsion = a.disjoint_mask_repulsion
+    model = configure_stage(model, a.stage, lora_r=a.lora_r, lora_alpha=a.lora_alpha,
+                            lora_dropout=a.lora_dropout)
     train, val = [SwissProtV2Dataset(tok, split, a.data_dir, a.feature_store, max_seq_len=a.max_seq_len)
                   for split in ("train", "val")]
+    train_rows = getattr(train, "rows", train)
+    sample_weights = compute_sample_weights(
+        train_rows, balanced_sampling=a.balanced_sampling,
+        task_weights={task: getattr(a, task + "_weight") for task in TASKS},
+        ligand_boost=a.ligand_boost, hard_neg_boost=a.hard_neg_boost, easy_neg_boost=a.easy_neg_boost,
+        discovery_complex_boost=a.discovery_complex_boost, max_weight=a.max_sample_weight)
+    if sample_weights is not None and int(os.environ.get("RANK", "0")) == 0:
+        log_task_shares(train_rows, sample_weights)
     eval_steps, save_steps = compute_eval_and_save_steps(
         len(train), a.batch_size, a.grad_accum, world, a.max_steps, a.save_steps)
     # Transformers 5.24.1 requires this direction of divisibility for automatic reload.
     hf_load_best = (save_steps % eval_steps == 0)
     args = TrainingArguments(
-        output_dir=a.output_dir, num_train_epochs=1 if a.stage == 1 else 3, max_steps=a.max_steps,
+        output_dir=a.output_dir, num_train_epochs=a.epochs, max_steps=a.max_steps,
         per_device_train_batch_size=a.batch_size, per_device_eval_batch_size=a.batch_size,
         dataloader_num_workers=a.workers, gradient_accumulation_steps=a.grad_accum,
-        learning_rate=a.lr, weight_decay=0., warmup_steps=.06, lr_scheduler_type="cosine",
+        learning_rate=a.lr, weight_decay=a.weight_decay, warmup_steps=.06, lr_scheduler_type="cosine",
         bf16=True, activation_checkpointing=True, activation_checkpointing_kwargs={"use_reentrant": False},
         remove_unused_columns=False, label_names=["labels"], prediction_loss_only=True,
         ddp_find_unused_parameters=False, average_tokens_across_devices=False, seed=a.seed,
@@ -400,7 +485,7 @@ def main():
         save_total_limit=a.save_total_limit, logging_steps=10, report_to="none", local_rank=a.local_rank,
         deepspeed=None if a.deepspeed.lower() == "none" else a.deepspeed)
     trainer = FragTrainer(model=model, args=args, processing_class=tok, balanced_sampling=a.balanced_sampling,
-                          length_bucket_mult=a.length_bucket_mult,
+                          length_bucket_mult=a.length_bucket_mult, sample_weights=sample_weights,
                           train_dataset=train, eval_dataset=val, data_collator=SwissProtV2Collator(tok),
                           sam_lr=a.sam_lr if a.sam_lr is not None else (1e-5 if a.stage == 1 else a.lr),
                           callbacks=[EarlyStoppingCallback(early_stopping_patience=a.patience)])

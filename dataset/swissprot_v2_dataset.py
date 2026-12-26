@@ -1,6 +1,7 @@
 """Swiss-Prot train/val only. All intervals are zero-based and half open."""
 import gzip
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -109,8 +110,57 @@ def _sampling_weights(rows):
     return [max(map(weight_for, targets(r)), default=1.) for r in rows]
 
 
-def weighted_sampler(rows, generator=None):
-    weights = _sampling_weights(rows)
+_COMPLEX_TYPES = {"domain", "repeat", "short sequence motif", "region of interest", "zinc finger region"}
+
+
+def compute_sample_weights(rows, *, balanced_sampling=False, task_weights=None, ligand_boost=1.0,
+                           hard_neg_boost=1.0, easy_neg_boost=1.0, discovery_complex_boost=1.0,
+                           max_weight=0.0):
+    """Return unnormalized per-row weights, or None for the original permutation sampler."""
+    task_weights = task_weights or {}
+    factors = (*task_weights.values(), ligand_boost, hard_neg_boost, easy_neg_boost, discovery_complex_boost)
+    if any(not math.isfinite(x) or x <= 0 for x in factors):
+        raise ValueError("task weights and boosts must be finite and positive")
+    if not math.isfinite(max_weight) or max_weight < 0:
+        raise ValueError("max_weight must be finite and non-negative")
+    if max_weight == 0 and all(x == 1 for x in factors):
+        return _sampling_weights(rows) if balanced_sampling else None
+
+    weights = []
+    for r in rows:
+        task = r["task"]
+        w = task_weights.get(task, 1.0)
+        if task == "referring" and (r.get("ligand_id") or r.get("ligand_name")):
+            w *= ligand_boost
+        elif task == "grounding" and not r.get("is_positive", True):
+            w *= hard_neg_boost if r.get("negative_type") == "hard_same_family" else easy_neg_boost
+        elif task == "discovery":
+            items = r.get("target_instances", ())
+            if len(items) >= 3 or any(t.get("ft_type") in _COMPLEX_TYPES for t in items):
+                w *= discovery_complex_boost
+        if balanced_sampling:
+            w *= max(map(weight_for, targets(r)), default=1.)
+        if max_weight > 0:
+            w = min(w, max_weight)
+        if not math.isfinite(w) or w <= 0:
+            raise ValueError(f"invalid sample weight {w} for {r.get('sample_id', task)}")
+        weights.append(w)
+    return weights
+
+
+def _sampler_weights(rows, balanced_sampling, sample_weights):
+    if sample_weights is None or len(sample_weights) == 0:
+        if not balanced_sampling:
+            return None
+        sample_weights = _sampling_weights(rows)
+    weights = torch.as_tensor(sample_weights, dtype=torch.double, device="cpu")
+    if weights.shape != (len(rows),) or not (torch.isfinite(weights) & (weights > 0)).all():
+        raise ValueError("expected one finite positive weight per row")
+    return weights
+
+
+def weighted_sampler(rows, generator=None, *, sample_weights=None):
+    weights = _sampler_weights(rows, True, sample_weights)
     sampler = _EpochWeightedSampler(weights, len(weights), replacement=True, generator=generator)
     sampler.seed = generator.initial_seed() if generator is not None else torch.initial_seed()
     return sampler
@@ -119,11 +169,11 @@ def weighted_sampler(rows, generator=None):
 class LengthBucketSampler(Sampler[int]):
     """One global draw per epoch. Accelerate alone distributes its micro-batches."""
     def __init__(self, rows, *, max_seq_len, micro_batch, world, grad_accum,
-                 length_bucket_mult, seed, balanced_sampling=False):
+                 length_bucket_mult, seed, balanced_sampling=False, sample_weights=None):
         if length_bucket_mult <= 0:
             raise ValueError("length_bucket_mult must be positive for bucketing")
         self.lengths = [min(max_seq_len, r["length"]) for r in rows]
-        self.weights = torch.tensor(_sampling_weights(rows), dtype=torch.double) if balanced_sampling else None
+        self.weights = _sampler_weights(rows, balanced_sampling, sample_weights)
         self.step_batch = micro_batch * world
         self.mega_size = self.step_batch * grad_accum * length_bucket_mult
         self.seed, self.epoch = seed, 0
@@ -228,7 +278,8 @@ def discovery_entry(index, description):
 
 def compact(row):
     keys = ("task", "uid", "length", "sample_id", "split", "grounding_query",
-            "is_positive", "instance_id", "spans", "referring_description", "ft_type")
+            "is_positive", "instance_id", "spans", "referring_description", "ft_type",
+            "negative_type", "ligand_id", "ligand_name")
     record = {k: row[k] for k in keys if k in row}
     if "target_instances" in row:
         record["target_instances"] = [compact(t) for t in row["target_instances"]]
