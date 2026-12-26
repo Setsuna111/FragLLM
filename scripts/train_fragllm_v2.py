@@ -446,6 +446,10 @@ def main():
         p.error(f"no valid checkpoint: provide --stage{a.stage - 1} to initialize stage {a.stage}")
     arch = resolve_fragment_adapter_arch(a.stage, a.fragment_adapter_arch, a.stage1, resume_ckpt)
     set_seed(a.seed)
+    # DeepSpeed ZeRO-2 flat BF16 parameter buffers do not 16-byte-align individual tensors;
+    # splitting 2D/1D groups for weight_decay shifts MultiheadAttention weights/biases onto
+    # addresses that crash PyTorch eval-only _native_multi_head_attention fast path on CUDA.
+    torch.backends.mha.set_fastpath_enabled(False)
     tok = AutoTokenizer.from_pretrained(a.model_path, local_files_only=True)
     model = ProteinQwen35ForCausalLM.from_qwen35_pretrained(a.model_path, tok, fragment_adapter_arch=arch)
     if resume_ckpt is None:

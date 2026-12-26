@@ -2268,6 +2268,7 @@ def test_stage2_cli_weighted_training_and_repulsion_logs(tmp_path, capsys, monke
             assert self.model.config.position_loss_weight == 2.5
             assert self.model.config.disjoint_mask_repulsion == .25
             assert [g["weight_decay"] for g in self.create_optimizer().param_groups] == [.01, 0., .01, 0., 0.]
+            assert not torch.backends.mha.get_fastpath_enabled()
             result = super().train(**kwargs)
             step, = (r for r in self.state.log_history if "loss" in r)
             assert step["repulsion_loss"] > 0
@@ -2289,7 +2290,12 @@ def test_stage2_cli_weighted_training_and_repulsion_logs(tmp_path, capsys, monke
         "--position-loss-weight", "2.5", "--disjoint-mask-repulsion", ".25", "--ligand-boost", "1.8",
         "--hard-neg-boost", "1.8", "--discovery-weight", "4", "--discovery-complex-boost", "1.2",
         "--max-sample-weight", "4.8"])
-    train.main()
+    prev_mha = torch.backends.mha.get_fastpath_enabled()
+    torch.backends.mha.set_fastpath_enabled(True)
+    try:
+        train.main()
+    finally:
+        torch.backends.mha.set_fastpath_enabled(prev_mha)
     assert capsys.readouterr().out.count("effective_task_shares referring=") == 1
     saved = ProteinQwen35Config.from_pretrained(output, local_files_only=True)
     assert saved.disjoint_mask_repulsion == .25 and saved.position_loss_weight == 2.5
