@@ -31,6 +31,105 @@ def options(**kwargs):
                                        esm_path=None, merged_model=None), **kwargs))
 
 
+def test_first_step_per_row(tok):
+    first = infer.FirstStep(tok)
+    scores = torch.zeros(4, len(tok))
+    scores[:, first.ids] = torch.tensor([[.2, .4, .4], [.7, .1, .2], [0., 0., 0.], [.1, .8, .1]]).log()
+    before = scores.clone()
+    assert first(None, scores) is scores
+    assert torch.equal(scores, before)
+    first(None, torch.zeros_like(scores))
+    assert first.scores[:2] == pytest.approx([.2, .7])
+    assert first.scores[2] is None and first.scores[3] == pytest.approx(.1)
+    single = infer.FirstStep(tok)
+    assert single.score is None
+    single(None, scores[:1])
+    assert single.score == scores[0, single.ids].softmax(0)[0].item()
+    ambiguous = infer.FirstStep(tiny_tok())
+    ambiguous(None, scores)
+    assert ambiguous.scores == [None] * 4
+
+
+@pytest.mark.parametrize("task", TASKS)
+@torch.no_grad()
+def test_hybrid_left_padding_greedy(task, monkeypatch):
+    t = tiny_tok()
+    t.add_tokens(["No", "The", "There"])
+    assert len(set(infer.FirstStep(t).ids)) == 3
+    config = cfg()
+    config.vocab_size = len(t)
+    assert config.layer_types == ["linear_attention", "full_attention"]
+    model = ProteinQwen35ForCausalLM(config).eval()
+    model.bind_special_tokens(t)
+    model.collapse_token_tables()
+    # Give the tiny model a predictable greedy continuation with a real SAM
+    # slot. Keep both attention blocks intact and every generation step free.
+    response = {"referring": [7], "grounding": [config.frag_position_id],
+                "discovery": [config.region_start_id, 7, config.frag_position_id, config.region_end_id]}
+    path = [t.unk_token_id, *response[task], t.eos_token_id]
+    for i, (src, dst) in enumerate(zip(path, path[1:])):
+        basis = torch.eye(config.hidden_size)[i]
+        model.model.embed_tokens.weight[src].copy_(basis)
+        model.lm_head.weight[dst].copy_(basis)
+    model.model.embed_tokens.weight[t.pad_token_id].fill_(2.)  # expose unmasked recurrent padding
+
+    lengths = [4, 13, 57, 73]  # include padding across a DeltaNet chunk boundary
+    data = {str(n): torch.randn(n, config.esm_dim) for n in lengths}
+    features = SimpleNamespace(get=lambda uid, seq, a, b: data[uid][a:b])
+    samples = [(dict(uid=str(n), sample_id=str(n), task=task, length=n,
+                     spans=[[1, 3]], grounding_query="site?"), "A" * n) for n in lengths]
+    generate = model.generate_with_grounding
+    generated, positions, hidden = [], [], []
+
+    def record(*args, **kw):
+        out = generate(*args, **kw)
+        generated.extend(zip(out["generated_texts"], out["per_sample_masks"], strict=True))
+        return out
+
+    def check_positions(module, args, kw):
+        pos = kw["position_ids"]
+        if len(pos) == 4:
+            if not positions:
+                mask = kw["attention_mask"]
+                assert kw["inputs_embeds"] is not None and (mask[:, 0] == 0).sum() == 3
+                for row, valid in zip(pos, mask.bool()):
+                    assert torch.equal(row[valid], torch.arange(valid.sum()))
+                    assert not row[~valid].any()
+            else:
+                assert torch.equal(pos, positions[-1][:, -1:] + 1)
+            positions.append(pos)
+
+    monkeypatch.setattr(model, "generate_with_grounding", record)
+    model.model.register_forward_pre_hook(check_positions, with_kwargs=True)
+    model.lm_head.register_forward_pre_hook(lambda mod, args: hidden.append(args[0][:, -1].clone()))
+    args = options(max_seq_len=96, batch_size=4, bucket_mult=1, max_new_tokens=8)
+    batched = list(infer.predict_rows(model, t, features, samples, args))
+    steps = len(path) - 1
+    assert len(positions) == len(hidden) == steps
+    for i, (row, sequence) in enumerate(samples):
+        expected = infer.predict(model, t, features, row, sequence, options(max_seq_len=96, max_new_tokens=8))
+        actual = batched[i]
+        infer.validate(actual, task)
+        text, masks = generated[i]
+        single_text, single_masks = generated[4 + i]
+        assert text == single_text == t.decode(path[1:])
+        for j in range(steps):
+            torch.testing.assert_close(hidden[j][i], hidden[(i + 1) * steps + j][0], atol=1e-5, rtol=1e-5)
+        assert len(masks) == len(single_masks) == int(task != "referring")
+        for mask, single in zip(masks, single_masks):
+            torch.testing.assert_close(mask["probs"], single["probs"], atol=1e-6, rtol=1e-5)
+            assert torch.equal(mask["mask"], single["mask"])
+            assert mask["spans"] == single["spans"] and mask["absolute_spans"] == single["absolute_spans"]
+        assert actual["abstain_score"] == pytest.approx(expected["abstain_score"], abs=1e-6)
+        assert actual["pred_abstain"] == expected["pred_abstain"]
+        for a, b in zip(actual["pred_instances"], expected["pred_instances"], strict=True):
+            assert a["spans"] == b["spans"] and a["text"] == b["text"]
+            assert a["score"] == pytest.approx(b["score"], abs=1e-6)
+    assert any(item["pred_instances"] for item in batched)
+    if task == "grounding":
+        assert len({item["abstain_score"] for item in batched}) == 4
+
+
 def test_validation_prompts_equal_training_prefixes(tok):
     examples = [next(task_rows(DATA, "val", "referring"))]
     for positive in (True, False):
@@ -300,7 +399,121 @@ def test_resume_and_checked_merge(tmp_path, tok, monkeypatch):
         assert final.read_bytes() == before
 
 
-def test_parallel_shell_two_cpu_workers(tmp_path):
+def test_bucket_prompt_sort_and_lazy_features(tok):
+    pending, loaded, calls = [], [], []
+
+    def samples():
+        for n in (3, 6, 5, 2, 4):
+            pending.append(n)
+            # Short protein, longest prompt. The last row belongs to a new bucket.
+            query = "site " * (20 if n == 3 else 1)
+            yield dict(task="grounding", uid=str(n), sample_id=str(n), length=n, grounding_query=query), "A" * n
+
+    def get(uid, seq, start, end):
+        loaded.append(int(uid))
+        return torch.zeros(end - start, 1)
+
+    def generate(tok, **kw):
+        widths = kw["protein_attention_mask"].sum(1).tolist()
+        calls.append((len(pending), len(loaded), widths))
+        assert kw["attention_mask"].sum(1).tolist() == sorted(kw["attention_mask"].sum(1).tolist())
+        return dict(generated_texts=[REJECTION] * len(widths), per_sample_masks=[[] for _ in widths])
+
+    args = options(batch_size=2, bucket_mult=2)
+    results = list(infer.predict_rows(SimpleNamespace(generate_with_grounding=generate), tok,
+                                     SimpleNamespace(get=get), samples(), args))
+    assert calls == [(4, 2, [2, 5]), (4, 4, [6, 3]), (5, 5, [4])]
+    assert loaded == [2, 5, 6, 3, 4]
+    assert [int(row["uid"]) for row in results] == loaded
+
+
+@pytest.mark.parametrize("flag", ["--batch-size", "--bucket-mult"])
+@pytest.mark.parametrize("value", ["0", "-1", "1.5"])
+def test_invalid_batch_arguments(flag, value, tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        infer.main(["--output-dir", str(tmp_path), "--merge-shards", flag, value])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("task", ["grounding", "discovery"])
+def test_batched_windows_resume_and_merge(task, tmp_path, monkeypatch, tok):
+    lengths = [6, 13, 3, 2, 36, 9, 5, 7, 4, 5]
+    rows = [dict(task=task, uid=str(i), sample_id=f"s{i}", length=n, grounding_query="site?")
+            for i, n in enumerate(lengths)]
+    sequences = {("test", str(i)): "A" * n for i, n in enumerate(lengths)}
+    monkeypatch.setattr(infer, "rows", lambda *args: iter(rows))
+    args = options(output_dir=tmp_path, shard_rank=0, num_shards=2, resume=False)
+    first = infer.output_path(args, task, "test", 0)
+    final = infer.output_path(args, task, "test")
+    calls = []
+    interrupt = False
+
+    def generate(tok, **kw):
+        widths = kw["protein_attention_mask"].sum(1).tolist()
+        starts = kw["window_start"].tolist()
+        calls.append(list(zip(widths, starts)))
+        if interrupt and len(calls) == 2:
+            # The previous batch completed two samples out of input order
+            # and only the first window of s4. Check flush before closing.
+            assert [r["sample_id"] for r in read(first)] == ["s2", "s0"]
+            raise RuntimeError("interrupted during long sample")
+        if task == "grounding":
+            processor, = kw["logits_processor"]
+            scores = torch.zeros(len(widths), len(tok))
+            scores[:, processor.ids[0]] = -kw["window_start"].float() / 10
+            processor(None, scores)
+            text = grounding_answer(1)
+        else:
+            assert not kw["logits_processor"]
+            text = discovery_entry(1, "site")
+        masks = [[dict(probs=torch.full((n,), .75 + start / 256))]
+                 for n, start in zip(widths, starts)]
+        return dict(generated_texts=[text + tok.eos_token + infer.POSITION] * len(widths),
+                    per_sample_masks=masks)
+
+    def run(rank):
+        args.shard_rank = rank
+        infer.run_shard(args, task, "test", sequences, SimpleNamespace(generate_with_grounding=generate),
+                        tok, FakeFeatures())
+
+    run(0)
+    run(1)
+    assert all(len(call) == 1 for call in calls)
+    infer.merge_shards(args, task, "test")
+    baseline = final.read_bytes()
+    if task == "grounding":
+        record = read(final)[4]
+        assert record["pred_instances"][0]["spans"] == [[0, 36]]
+        assert record["abstain_score"] == pytest.approx(torch.tensor([-2.8, 0., 0.]).softmax(0)[0].item())
+    else:
+        assert len(read(final)[5]["pred_instances"]) == 1  # deduplicate overlapping windows
+
+    calls.clear()
+    args.batch_size, args.bucket_mult = 3, 2
+    interrupt = True
+    with pytest.raises(RuntimeError, match="interrupted during long sample"):
+        run(0)
+    assert calls == [[(3, 0), (6, 0), (8, 0)], [(8, 4), (8, 8), (8, 12)]]
+    with first.open("ab") as f:
+        f.write(b'{"sample_id":')
+    calls.clear()
+    interrupt = False
+    args.resume = True
+    run(0)
+    assert [start for call in calls for width, start in call if width == 8] == list(range(0, 29, 4))
+    assert sorted(r["sample_id"] for r in read(first)) == ["s0", "s2", "s4", "s6", "s8"]
+    calls.clear()
+    run(0)
+    assert not calls
+    args.resume = False
+    run(1)
+    assert max(map(len, calls)) == 3
+    infer.merge_shards(args, task, "test")
+    assert final.read_bytes() == baseline
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_parallel_shell_two_cpu_workers(tmp_path, batched):
     make_dataset(tmp_path)
     config = cfg()
     config.layer_types = ["full_attention"] * config.num_hidden_layers
@@ -315,6 +528,8 @@ def test_parallel_shell_two_cpu_workers(tmp_path):
                FRAGLLM_MERGED_MODEL=str(tmp_path / "merged"), FRAGLLM_TASKS="grounding",
                FRAGLLM_SPLITS="temporal_new", FRAGLLM_MAX_NEW_TOKENS="2", FRAGLLM_MASK_THRESHOLD=".6",
                FRAGLLM_NUM_GPUS="2", FRAGLLM_MAX_SAMPLES="3", CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1")
+    if batched:
+        env.update(FRAGLLM_INFER_BATCH_SIZE="2", FRAGLLM_INFER_BUCKET_MULT="1")
     proc = subprocess.run(["bash", str(ROOT / "scripts/run_infer_v2.sh"), "--device", "cpu"],
                           env=env, capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, proc.stderr
@@ -362,6 +577,11 @@ def test_real_generation_and_checkpoint_roundtrip(tmp_path):
     expected = logits(adapter)
     torch.testing.assert_close(logits(loaded), expected)
     assert not torch.allclose(logits(original), expected)
+    assert any("lora_B" in name for name, _ in loaded.named_parameters())
+    in_memory, _ = infer.load_model(options(base_model_path=fixture.model_path, checkpoint_dir=stage2,
+                                            merge_lora=True))
+    assert not any("lora_" in name for name, _ in in_memory.named_parameters())
+    torch.testing.assert_close(logits(in_memory), expected, atol=1e-5, rtol=1e-5)
     # Exercise the real generate_with_grounding path, including its first-step processor.
     pred = infer.predict(loaded, tok2, features, row, "ACDEFG", args)
     check_contract(pred)

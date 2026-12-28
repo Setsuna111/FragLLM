@@ -855,6 +855,81 @@ def test_generate_first_token_and_zero_steps():
     assert negative["per_sample_masks"] == [[]]
 
 
+@pytest.mark.parametrize("size", [1, 2])
+@pytest.mark.parametrize("collapsed", [False, True])
+@torch.no_grad()
+def test_generation_norm_matches_all_hidden_states(size, collapsed):
+    m, t = tiny()
+    if collapsed:
+        m.collapse_token_tables()
+    m.eval()
+    pos = m.config.frag_position_id
+    ids = torch.tensor([[48, 48, 48, 3], [0, 0, 48, 4]])[:size]
+    features = torch.randn(size, 3, 16)
+    valid = torch.tensor([[True, True, True], [True, False, False]])[:size]
+    attention = ids.ne(t.pad_token_id).long()
+    offsets = [7, 20][:size]
+    # Force an extra EOS ID on the short row. HF then fills its tail with
+    # the marker itself, which must never be sent to SAM.
+    tokens = [[pos, 8, pos, t.eos_token_id], [pos, 9]]
+    generation = dict(max_new_tokens=4, do_sample=False, use_cache=True,
+                      eos_token_id=[t.eos_token_id, 9], pad_token_id=pos,
+                      prefix_allowed_tokens_fn=lambda b, seq: [tokens[b][min(len(seq), len(tokens[b]) - 1)]])
+    old = m.generate(inputs_embeds=m.multimodal_embeddings(ids, features, valid),
+                     attention_mask=attention, output_hidden_states=True,
+                     return_dict_in_generate=True, **generation)
+    if size > 1:
+        assert old.sequences[1].tolist() == [pos, 9, pos, pos]
+    states = torch.stack([step[-1][:, -1] for step in old.hidden_states], dim=1)
+    rows = [0, 0] + ([1] if size > 1 else [])
+    prompts = states[rows, [0, 2, 0][:len(rows)]]
+    expected = m.protein_sam(features[rows], valid[rows], prompts)["mask_probs"]
+    norm, sam = [], []
+    norm_hook = m.model.norm.register_forward_hook(lambda mod, args, out: norm.append(out[:, -1].clone()))
+    sam_hook = m.protein_sam.register_forward_pre_hook(lambda mod, args: sam.append(args[2]))
+    try:
+        out = m.generate_with_grounding(t, ids, features, valid, attention, window_start=offsets,
+                                        **generation)
+    finally:
+        norm_hook.remove()
+        sam_hook.remove()
+    torch.testing.assert_close(torch.stack(norm, dim=1), states, atol=0, rtol=0)
+    assert len(sam) == 1
+    torch.testing.assert_close(sam[0], prompts, atol=0, rtol=0)
+    assert out["generated_texts"] == t.batch_decode(tokens[:size], skip_special_tokens=False)
+    assert [len(items) for items in out["per_sample_masks"]] == [2, 1][:size]
+    flat = [item for items in out["per_sample_masks"] for item in items]
+    for i, b in enumerate(rows):
+        torch.testing.assert_close(flat[i]["probs"], expected[i, valid[b]], atol=0, rtol=0)
+        assert flat[i]["absolute_spans"] == [(a + offsets[b], e + offsets[b]) for a, e in flat[i]["spans"]]
+
+
+def test_generation_norm_cleanup_and_empty_output(monkeypatch):
+    m, t = tiny()
+    m.eval()
+    args = dict(input_ids=torch.tensor([[48, 3], [48, 4]]), protein_features=torch.randn(2, 1, 16),
+                protein_attention_mask=torch.ones(2, 1), attention_mask=torch.ones(2, 2).long())
+    hooks = dict(m.model.norm._forward_hooks)
+    empty = dict(generated_texts=["", ""], per_sample_masks=[[], []])
+    assert m.generate_with_grounding(t, **args, max_new_tokens=0) == empty
+
+    def fail(input_ids, scores):
+        assert len(m.model.norm._forward_hooks) == len(hooks) + 1
+        raise RuntimeError("interrupted after prefill")
+
+    with pytest.raises(RuntimeError, match="interrupted after prefill"):
+        m.generate_with_grounding(t, **args, max_new_tokens=2, logits_processor=[fail])
+    assert dict(m.model.norm._forward_hooks) == hooks
+
+    def no_steps(self, **kwargs):
+        assert not kwargs.get("output_hidden_states")
+        return SimpleNamespace(sequences=torch.empty((2, 0), dtype=torch.long))
+
+    monkeypatch.setattr(Qwen3_5ForCausalLM, "generate", no_steps)
+    assert m.generate_with_grounding(t, **args, max_new_tokens=2, output_hidden_states=True) == empty
+    assert dict(m.model.norm._forward_hooks) == hooks
+
+
 @torch.no_grad()
 def test_bf16_lora_merge_rounds_only_the_sum():
     from scripts.merge_lora_v2 import merge_projections

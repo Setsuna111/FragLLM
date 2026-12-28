@@ -44,6 +44,7 @@ common=(--data-dir "$DATA_DIR" --output-dir "$OUTPUT_DIR" --tasks "${tasks[@]}"
         --splits "${splits[@]}" --num-shards "$NGPUS")
 if [[ -n "${FRAGLLM_MAX_SAMPLES:-}" ]]; then common+=(--max-samples "$FRAGLLM_MAX_SAMPLES"); fi
 infer=(--max-seq-len "${FRAGLLM_MAX_SEQ_LEN:-2048}" --max-new-tokens "${FRAGLLM_MAX_NEW_TOKENS:-1024}"
+       --batch-size "${FRAGLLM_INFER_BATCH_SIZE:-1}" --bucket-mult "${FRAGLLM_INFER_BUCKET_MULT:-16}"
        --mask-threshold "${FRAGLLM_MASK_THRESHOLD:-0.5}" --esm-path "$ESM_PATH")
 if [[ -f "$FEATURE_STORE/index.json" ]]; then infer+=(--feature-store "$FEATURE_STORE"); fi
 if [[ "${FRAGLLM_RESUME:-0}" == 1 ]]; then infer+=(--resume); fi

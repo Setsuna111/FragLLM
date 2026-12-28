@@ -366,25 +366,55 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
         results = [[] for _ in range(len(x))]
         if kwargs.get("max_new_tokens") == 0:
             return dict(generated_texts=[""] * len(x), per_sample_masks=results)
-        kwargs.update(output_hidden_states=True, return_dict_in_generate=True)
-        out = super().generate(inputs_embeds=x, attention_mask=attention_mask, **kwargs)
-        ids = out.sequences
-        texts = tokenizer.batch_decode(ids, skip_special_tokens=False)
-        if ids.size(1):
-            assert len(out.hidden_states) == ids.size(1)
-            states = torch.stack([step[-1][:, -1] for step in out.hidden_states], dim=1)
-            where = ids == self.config.frag_position_id
-            rows = where.nonzero()[:, 0]
-            if len(rows):
-                valid = protein_attention_mask[rows].bool()
-                probs = self.protein_sam(protein_features[rows], valid, states[where])["mask_probs"]
-                spans = decode_masks_to_spans(probs, valid, threshold)
-                for i, b in enumerate(rows.tolist()):
-                    offset = int(window_start[b]) if window_start is not None else 0
-                    p = probs[i, valid[i]]
-                    binary = torch.zeros_like(p, dtype=torch.bool)
-                    for s, e in spans[i]:
-                        binary[s:e] = True
-                    results[b].append(dict(probs=p, mask=binary, spans=spans[i],
-                                           absolute_spans=[(s + offset, e + offset) for s, e in spans[i]]))
+        steps = []
+
+        def capture_last_token(module, inputs, output):
+            # A detached slice alone would pin the entire prefill allocation.
+            last = output[:, -1].detach()
+            steps.append(last.clone() if output.size(1) > 1 else last)
+
+        kwargs.update(output_hidden_states=False, return_dict_in_generate=True)
+        handle = self.model.norm.register_forward_hook(capture_last_token)
+        try:
+            ids = super().generate(inputs_embeds=x, attention_mask=attention_mask, **kwargs).sequences
+        finally:
+            handle.remove()
+        if not ids.size(1):
+            return dict(generated_texts=[""] * len(x), per_sample_masks=results)
+        if len(steps) != ids.size(1):
+            raise RuntimeError(f"Expected one norm output per generated token, got {len(steps)} for {ids.size(1)}")
+
+        # Keep the first EOS in the decoded text, just like unbatched generate.
+        # Inspect token IDs before decoding so padding/noise can never add SAM slots.
+        eos = getattr(kwargs.get("generation_config"), "eos_token_id", None)
+        if eos is None:
+            eos = self.generation_config.eos_token_id
+        eos = kwargs.get("eos_token_id", eos)
+        stops = set(torch.as_tensor(eos).reshape(-1).tolist()) if eos is not None else set()
+        if len(x) > 1:
+            # Match the inference script even if a custom config omits a stop.
+            stops.update(getattr(tokenizer, key, None) for key in ("eos_token_id", "pad_token_id"))
+        sequences = ids.tolist()
+        rows, prompts = [], []
+        for b, tokens in enumerate(sequences):
+            for i, token in enumerate(tokens):
+                if token in stops:
+                    del tokens[i + 1:]
+                    break
+                if token == self.config.frag_position_id:
+                    rows.append(b)
+                    prompts.append(steps[i][b])
+        texts = tokenizer.batch_decode(sequences, skip_special_tokens=False)
+        if rows:
+            valid = protein_attention_mask[rows].bool()
+            probs = self.protein_sam(protein_features[rows], valid, torch.stack(prompts))["mask_probs"]
+            spans = decode_masks_to_spans(probs, valid, threshold)
+            for i, b in enumerate(rows):
+                offset = int(window_start[b]) if window_start is not None else 0
+                p = probs[i, valid[i]]
+                binary = torch.zeros_like(p, dtype=torch.bool)
+                for s, e in spans[i]:
+                    binary[s:e] = True
+                results[b].append(dict(probs=p, mask=binary, spans=spans[i],
+                                       absolute_spans=[(s + offset, e + offset) for s, e in spans[i]]))
         return dict(generated_texts=texts, per_sample_masks=results)

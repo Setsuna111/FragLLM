@@ -1,5 +1,6 @@
 """Generate one prediction per Swiss-Prot sample, or validate and merge rank outputs."""
 import argparse
+from dataclasses import dataclass, field
 from itertools import islice
 import json
 import math
@@ -70,9 +71,14 @@ def load_model(args):
             raise ValueError(f"Incomplete LoRA adapter in {root}")
         if adapter:
             from peft import PeftModel
-            # PEFT installs the active LoRA projections in the backbone in place.
-            model = PeftModel.from_pretrained(model, root, is_trainable=False,
-                                              local_files_only=True).get_base_model()
+            peft_model = PeftModel.from_pretrained(model, root, is_trainable=False, local_files_only=True)
+            if getattr(args, "merge_lora", False):
+                # Match the standalone exporter. Merging changes bf16 rounding,
+                # so retain the original active adapters unless explicitly requested.
+                from scripts.merge_lora_v2 import merge_projections
+                model = merge_projections(peft_model.eval())
+            else:
+                model = peft_model.get_base_model()
     model.config.use_cache = True
     return model.eval().requires_grad_(False).to(args.device), tok
 
@@ -171,40 +177,72 @@ class FirstStep:
     """Read only the first scores during generation. Never change decoding."""
     def __init__(self, tok):
         self.ids = [encode(tok, grounding_answer(n))[0] for n in (0, 1, 2)]
-        self.score = None
+        self.scores = None
+
+    @property
+    def score(self):
+        """Preserve the original scalar accessor for single-window callers."""
+        return self.scores[0] if self.scores and len(self.scores) == 1 else self.scores
 
     def __call__(self, input_ids, scores):
-        ids, self.ids = self.ids, None
-        if ids and len(set(ids)) == 3:
-            p = scores[0, ids].float().softmax(0)[0].item()
-            if math.isfinite(p):
-                self.score = p
+        if self.scores is None:
+            if len(set(self.ids)) == 3:
+                probs = scores[:, self.ids].float().softmax(-1)[:, 0].tolist()
+                self.scores = [p if math.isfinite(p) else None for p in probs]
+            else:
+                self.scores = [None] * len(scores)
         return scores
 
 
-def generate_window(model, tok, row, sequence, features, start, ref, args):
+@dataclass
+class _Sample:
+    row: dict
+    sequence: str
+    window_count: int | None = None
+    outputs: list = field(default_factory=list)
+
+
+def _prepare_window(tok, row, sequence, start, ref, args):
     end = min(len(sequence), start + args.max_seq_len)
     ids = prompt_ids(tok, row, end - start, args.ref_instruction)
-    sample = dict(input_ids=ids, prompt_length=len(ids), sequence=sequence[start:end],
-                  window_start=start, position_ref=ref,
-                  protein_features=features.get(row["uid"], sequence, start, end))
-    batch = SwissProtV2Collator(tok, inference=True)([sample])
+    return dict(input_ids=ids, prompt_length=len(ids), sequence=sequence[start:end],
+                window_start=start, position_ref=ref)
+
+
+def _generate_batch(model, tok, features, group, args):
+    # Only the active batch needs ESM tensors. The sort buffer holds prompts.
+    inputs = []
+    for sample, window in group:
+        start = window["window_start"]
+        end = start + len(window["sequence"])
+        x = features.get(sample.row["uid"], sample.sequence, start, end)
+        inputs.append(dict(window, protein_features=x))
+    batch = SwissProtV2Collator(tok, inference=True)(inputs)
     batch = {k: v.to(args.device) if torch.is_tensor(v) else v for k, v in batch.items()}
-    first = FirstStep(tok) if row["task"] == "grounding" else None
+    first = FirstStep(tok) if group[0][0].row["task"] == "grounding" else None
     out = model.generate_with_grounding(
         tok, **batch, threshold=args.mask_threshold, use_cache=True, do_sample=False,
         max_new_tokens=args.max_new_tokens, logits_processor=[first] if first else [])
-    text = out["generated_texts"][0]
-    for stop in (tok.eos_token, tok.pad_token):
-        if stop:
-            text = text.split(stop, 1)[0]
-    masks = []
-    for item in out["per_sample_masks"][0][:text.count(POSITION)]:
-        p = item["probs"].detach().float().cpu()
-        if p.shape != (end - start,) or not ((0 <= p) & (p <= 1)).all():
-            raise ValueError(f"Invalid mask probabilities for {row['sample_id']}")
-        masks.append(p)
-    return text.strip(), masks, first.score if first else None
+    scores = first.scores if first and first.scores is not None else [None] * len(group)
+    for (sample, window), text, items, score in zip(
+            group, out["generated_texts"], out["per_sample_masks"], scores, strict=True):
+        for stop in (tok.eos_token, tok.pad_token):
+            if stop:
+                text = text.split(stop, 1)[0]
+        masks = []
+        for item in items[:text.count(POSITION)]:
+            p = item["probs"].detach().float().cpu()
+            if p.shape != (len(window["sequence"]),) or not ((0 <= p) & (p <= 1)).all():
+                raise ValueError(f"Invalid mask probabilities for {sample.row['sample_id']}")
+            masks.append(p)
+        yield sample, window["window_start"], (text.strip(), masks, score)
+
+
+def generate_window(model, tok, row, sequence, features, start, ref, args):
+    window = _prepare_window(tok, row, sequence, start, ref, args)
+    group = [(_Sample(row, sequence, 1), window)]
+    _, _, result = next(_generate_batch(model, tok, features, group, args))
+    return result
 
 
 def decode_mask(probs, threshold=.5, offset=0, text=""):
@@ -272,14 +310,11 @@ def fuse_grounding(predictions, length, threshold):
     return result
 
 
-@torch.inference_mode()
-def predict(model, tok, features, row, sequence, args):
-    task, threshold = row["task"], args.mask_threshold
-    if len(sequence) != row["length"] or not sequence:
-        raise ValueError(f"Sequence length mismatch for {row['uid']}")
+def _aggregate(row, outputs, threshold):
+    task = row["task"]
     grounding, discovery, scores = [], [], []
-    for start, ref in windows(row, args.max_seq_len):
-        text, masks, score = generate_window(model, tok, row, sequence, features, start, ref, args)
+    # Preserve the original overlap matching and tie-breaking order.
+    for start, text, masks, score in sorted(outputs, key=lambda output: output[0]):
         if task == "referring":
             instances = [dict(spans=[], text=text, score=1.)]
         elif task == "grounding":
@@ -291,13 +326,49 @@ def predict(model, tok, features, row, sequence, args):
         else:
             discovery.extend(discovery_entries(text, masks, start, threshold))
     if task == "grounding":
-        instances = fuse_grounding(grounding, len(sequence), threshold)
+        instances = fuse_grounding(grounding, row["length"], threshold)
     elif task == "discovery":
         instances = deduplicate(discovery)
     # Only Grounding has a rejection template. One positive window suffices.
     return dict(uid=row["uid"], sample_id=row["sample_id"], task=task,
                 pred_abstain=task == "grounding" and not instances,
                 abstain_score=min(scores, default=0.), pred_instances=instances)
+
+
+def _pending_windows(tok, samples, args):
+    for row, sequence in samples:
+        if len(sequence) != row["length"] or not sequence:
+            raise ValueError(f"Sequence length mismatch for {row['uid']}")
+        sample = _Sample(row, sequence)
+        for count, (start, ref) in enumerate(windows(row, args.max_seq_len), 1):
+            # Referring has one crop. Other tasks slide up to the C terminus.
+            # Mark the last window before sorting without buffering a long protein.
+            if row["task"] == "referring" or start + args.max_seq_len >= len(sequence):
+                sample.window_count = count
+            yield sample, _prepare_window(tok, row, sequence, start, ref, args)
+
+
+@torch.inference_mode()
+def predict_rows(model, tok, features, samples, args):
+    """Stream completed predictions for one task, even when a sample spans buckets."""
+    size = getattr(args, "batch_size", 1)
+    limit = size * getattr(args, "bucket_mult", 16) if size > 1 else 1
+    pending = _pending_windows(tok, samples, args)
+    while block := list(islice(pending, limit)):
+        block.sort(key=lambda pair: pair[1]["prompt_length"])
+        for i in range(0, len(block), size):
+            group = block[i:i + size]
+            for sample, start, result in _generate_batch(model, tok, features, group, args):
+                sample.outputs.append((start, *result))
+                if len(sample.outputs) == sample.window_count:
+                    item = _aggregate(sample.row, sample.outputs, args.mask_threshold)
+                    sample.outputs.clear()
+                    yield item
+        block.clear()
+
+
+def predict(model, tok, features, row, sequence, args):
+    return next(predict_rows(model, tok, features, [(row, sequence)], args))
 
 
 def rows(args, task, split):
@@ -371,7 +442,9 @@ def run_shard(args, task, split, sequences, model, tok, features):
                 raise ValueError(f"Duplicate sample in {path}: {sid}")
             done[sid] = item["uid"]
     count = 0
-    with path.open("a" if args.resume else "w", encoding="utf-8") as f:
+
+    def unfinished():
+        nonlocal count
         for i, row in enumerate(rows(args, task, split)):
             if i % args.num_shards != args.shard_rank:
                 continue
@@ -381,7 +454,10 @@ def run_shard(args, task, split, sequences, model, tok, features):
                 if done.pop(sid) != uid:
                     raise ValueError(f"UID mismatch for {sid}")
                 continue
-            item = predict(model, tok, features, row, sequences[split, uid], args)
+            yield row, sequences[split, uid]
+
+    with path.open("a" if args.resume else "w", encoding="utf-8") as f:
+        for item in predict_rows(model, tok, features, unfinished(), args):
             validate(item, task)
             f.write(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n")
             f.flush()
@@ -425,6 +501,7 @@ def main(argv=None):
     source = p.add_mutually_exclusive_group()
     source.add_argument("--merged-model", type=Path)
     source.add_argument("--checkpoint-dir", type=Path)
+    p.add_argument("--merge-lora", action="store_true", help="merge checkpoint LoRA in memory before inference")
     p.add_argument("--base-model-path", type=Path, default=default_qwen_path())
     p.add_argument("--data-dir", type=Path, default=default_data_dir())
     p.add_argument("--feature-store", type=Path)
@@ -432,6 +509,8 @@ def main(argv=None):
     p.add_argument("--device", default="cuda")
     p.add_argument("--tasks", nargs="+", choices=TASKS, default=TASKS)
     p.add_argument("--splits", nargs="+", choices=SPLITS, default=SPLITS[1:])
+    p.add_argument("--batch-size", type=int, default=1, help="windows per generation call")
+    p.add_argument("--bucket-mult", type=int, default=16, help="batches per prompt length sort buffer")
     p.add_argument("--max-seq-len", type=int, default=2048)
     p.add_argument("--max-new-tokens", type=int, default=1024)
     p.add_argument("--ref-instruction", type=int, choices=range(len(REF_INSTRUCTIONS)), default=0)
@@ -443,6 +522,8 @@ def main(argv=None):
     p.add_argument("--merge-shards", action="store_true")
     p.add_argument("--output-dir", type=Path, required=True)
     args = p.parse_args(argv)
+    if args.batch_size < 1 or args.bucket_mult < 1:
+        p.error("--batch-size and --bucket-mult must be positive integers")
     if not 0 <= args.shard_rank < args.num_shards or not 0 <= args.mask_threshold <= 1:
         p.error("invalid shard rank/count or threshold")
     if args.max_seq_len < 2 or args.max_new_tokens < 1 or (args.max_samples is not None and args.max_samples < 1):
