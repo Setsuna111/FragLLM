@@ -2316,6 +2316,95 @@ def test_stage1_frequent_save_resume_and_best_export(tmp_path, monkeypatch, max_
     assert any(not torch.equal(exported[k], final[k]) for k in final)
 
 
+def test_stage2_eval_milestones_survive_rotation_and_load(tmp_path, monkeypatch):
+    from functools import partial
+    from scripts import infer_fragllm_v2 as infer, train_fragllm_v2 as train
+
+    base, stage1, out = tmp_path / "base", tmp_path / "stage1", tmp_path / "out"
+    base.mkdir()
+    mock_checkpoint(base)
+    tiny_tok().save_pretrained(base)
+    model, tok = tiny()
+    save_trainables(configure_stage(model, 1), tok, stage1)
+    data = [batch(), batch()]
+    monkeypatch.setattr(train, "SwissProtV2Dataset", lambda tok, split, *a, **kw:
+                        data if split == "train" else data[:1])
+    monkeypatch.setattr(train, "SwissProtV2Collator", lambda tok: lambda items: items[0])
+    monkeypatch.setattr(train, "TrainingArguments", partial(TrainingArguments, use_cpu=True))
+    monkeypatch.setattr(sys, "argv", [
+        "train", "--stage", "2", "--stage1", str(stage1), "--model-path", str(base),
+        "--feature-store", "unused", "--output-dir", str(out), "--deepspeed", "none",
+        "--workers", "0", "--grad-accum", "1", "--length-bucket-mult", "0", "--max-steps", "3",
+        "--save-eval-milestones", "--save-steps", "1", "--save-total-limit", "1", "--patience", "6"])
+    prev_mha = torch.backends.mha.get_fastpath_enabled()
+    try:
+        train.main()
+    finally:
+        torch.backends.mha.set_fastpath_enabled(prev_mha)
+
+    root = out / "milestones"
+    paths = {step: root / f"ep{step / 2:.1f}_step{step}" for step in (1, 2, 3)}
+    assert set(root.iterdir()) == set(paths.values())
+    expected = {"adapter_model.safetensors", "adapter_config.json", "non_lora_trainables.pt",
+                "config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                "milestone_meta.json"}
+    for step, path in paths.items():
+        assert all((path / name).stat().st_size > 0 for name in expected)
+        assert {p.name for p in path.iterdir()} <= expected | {"README.md"}
+        meta = json.loads((path / "milestone_meta.json").read_bytes())
+        assert (meta["step"], meta["epoch"]) == (step, step / 2)
+        assert all(math.isfinite(meta[k]) for k in train.EVAL_LOSSES)
+
+    # HF may keep both the best and latest checkpoints even with save_total_limit=1.
+    assert (out / "checkpoint-3" / "optimizer.pt").is_file()
+    removed = [p for step, p in paths.items() if not (out / f"checkpoint-{step}").exists()]
+    assert removed
+    merged, _ = infer.load_model(SimpleNamespace(merged_model=None, checkpoint_dir=removed[0],
+                                                 base_model_path=base, merge_lora=True, device="cpu"))
+    assert not any("lora_" in name for name, _ in merged.named_parameters())
+    assert torch.isfinite(merged(**batch(), use_cache=False).loss)
+
+
+def test_eval_milestone_rank_retry_and_cleanup(tmp_path, monkeypatch):
+    from scripts import train_fragllm_v2 as train
+
+    model, tok = tiny()
+    callback = train.EvalMilestoneCallback()
+    args = SimpleNamespace(output_dir=tmp_path, should_save=True)
+    state = SimpleNamespace(global_step=0, epoch=None)
+    root = tmp_path / "milestones"
+    callback.on_evaluate(args, state, None)
+    state.global_step = 7
+    args.should_save = False
+    with monkeypatch.context() as patch:
+        barriers = []
+        patch.setattr(torch.distributed, "is_initialized", lambda: True)
+        patch.setattr(torch.distributed, "barrier", lambda: barriers.append(True))
+        callback.on_evaluate(args, state, None)
+        assert barriers == [True]
+    assert not root.exists()
+
+    args.should_save = True
+    wrapped = SimpleNamespace(module=SimpleNamespace(module=model))
+    target = root / "ep0.0_step7"
+
+    def fail_save(model, tokenizer, directory):
+        assert directory.name.startswith(".tmp_ep0.0_step7_") and not target.exists()
+        (directory / "partial").touch()
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(train, "save_trainables", fail_save)
+        with pytest.raises(OSError, match="interrupted"):
+            callback.on_evaluate(args, state, None, wrapped, tok)
+    assert not list(root.iterdir())
+    callback.on_evaluate(args, state, None, wrapped, tok, {"eval_loss": 1.5, "eval_text": "x", "loss": 2})
+    callback.on_evaluate(args, state, None, wrapped, tok)
+    assert list(root.iterdir()) == [target]
+    assert (target / "non_lora_trainables.pt").is_file()
+    assert json.loads((target / "milestone_meta.json").read_bytes()) == {"step": 7, "epoch": 0., "eval_loss": 1.5}
+
+
 def test_stage2_cli_weighted_training_and_repulsion_logs(tmp_path, capsys, monkeypatch):
     from scripts import train_fragllm_v2 as train
 
@@ -2373,6 +2462,7 @@ def test_stage2_cli_weighted_training_and_repulsion_logs(tmp_path, capsys, monke
         torch.backends.mha.set_fastpath_enabled(prev_mha)
     assert capsys.readouterr().out.count("effective_task_shares referring=") == 1
     saved = ProteinQwen35Config.from_pretrained(output, local_files_only=True)
+    assert not (output / "milestones").exists()
     assert saved.disjoint_mask_repulsion == .25 and saved.position_loss_weight == 2.5
 
 

@@ -540,6 +540,43 @@ def test_parallel_shell_two_cpu_workers(tmp_path, batched):
     assert [r["sample_id"][-1] for r in read(tmp_path / "out/grounding_temporal_new.jsonl")] == list("012")
 
 
+@pytest.mark.parametrize("both", [False, True])
+def test_stage2_quick_eval_requires_one_source(both):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FRAGLLM_")}
+    if both:
+        env.update(FRAGLLM_MERGED_MODEL="merged", FRAGLLM_CKPT_DIR="checkpoint")
+    proc = subprocess.run(["bash", ROOT / "scripts/run_stage2_quick_eval_v2_z4.sh"],
+                          env=env, text=True, capture_output=True, timeout=10)
+    assert proc.returncode == 1
+    assert "exactly one of FRAGLLM_MERGED_MODEL or FRAGLLM_CKPT_DIR" in proc.stderr
+
+
+@pytest.mark.parametrize("run", ["s2d_b_anneal", "s2e_b_disc36", "s2f_lora128_lig", "s2g_balanced_hard"])
+def test_stage2_final_quick_eval_selects_latest_complete(tmp_path, run):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    entry = scripts / f"run_stage2_v3_{run[2]}_final_quick_eval_z4.sh"
+    entry.write_bytes((ROOT / "scripts" / entry.name).read_bytes())
+    (scripts / "run_stage2_quick_eval_v2_z4.sh").write_text('echo "$FRAGLLM_CKPT_DIR"\n')
+    root = tmp_path / "checkpoints" / f"v2_stage2_{run}" / "milestones"
+
+    def create(name):
+        path = root / name
+        path.mkdir(parents=True)
+        for file in ("adapter_model.safetensors", "adapter_config.json", "non_lora_trainables.pt", "config.json"):
+            (path / file).write_bytes(b"x")
+        return path
+
+    create(".tmp_ep3.0_step200")
+    (create("ep2.5_step120") / "adapter_config.json").unlink()
+    (create("ep2.0_step101") / "non_lora_trainables.pt").write_bytes(b"")
+    proc = subprocess.run(["bash", entry], text=True, capture_output=True, timeout=10)
+    assert proc.returncode == 1 and "No complete milestone" in proc.stderr
+    create("ep1.0_step9")
+    latest = create("ep1.0_step100")
+    assert subprocess.check_output(["bash", entry], text=True, timeout=10).strip() == str(latest)
+
+
 def test_real_generation_and_checkpoint_roundtrip(tmp_path):
     fixture = diagnostic_fixture(tmp_path)
     t = AutoTokenizer.from_pretrained(fixture.model_path, local_files_only=True)

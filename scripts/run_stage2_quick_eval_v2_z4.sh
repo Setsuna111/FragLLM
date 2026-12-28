@@ -5,7 +5,12 @@ REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 ROOT="$(dirname "$REPO")"
 cd "$REPO"
 
-MERGED="${FRAGLLM_MERGED_MODEL:?FRAGLLM_MERGED_MODEL is required}"
+MERGED="${FRAGLLM_MERGED_MODEL:-}"
+CKPT_DIR="${FRAGLLM_CKPT_DIR:-}"
+if [[ ( -z "$MERGED" && -z "$CKPT_DIR" ) || ( -n "$MERGED" && -n "$CKPT_DIR" ) ]]; then
+    echo "Set exactly one of FRAGLLM_MERGED_MODEL or FRAGLLM_CKPT_DIR" >&2
+    exit 1
+fi
 OUT_DIR="${FRAGLLM_OUTPUT_DIR:?FRAGLLM_OUTPUT_DIR is required}"
 MODEL_NAME="${FRAGLLM_MODEL_NAME:?FRAGLLM_MODEL_NAME is required}"
 DONE_MARKER="${FRAGLLM_DONE_MARKER:?FRAGLLM_DONE_MARKER is required}"
@@ -39,12 +44,23 @@ require_files() {
         [[ -s "$file" && -f "$file" ]] || { echo "Missing or empty: $file" >&2; exit 1; }
     done
 }
-require_files "$MERGED/config.json" "$MERGED/.merge_verified" \
-    "$EVAL_STORE/index.json" "$BIOBERT_DIR/config.json"
-for weight in "$MERGED"/*.safetensors "$MERGED"/pytorch_model*.bin; do
-    if [[ -f "$weight" && -s "$weight" ]]; then break; fi
-done
-[[ -f "$weight" && -s "$weight" ]] || { echo "Missing nonempty weights: $MERGED" >&2; exit 1; }
+if [[ -n "$MERGED" ]]; then
+    require_files "$MERGED/config.json" "$MERGED/.merge_verified" \
+        "$EVAL_STORE/index.json" "$BIOBERT_DIR/config.json"
+    for weight in "$MERGED"/*.safetensors "$MERGED"/pytorch_model*.bin; do
+        if [[ -f "$weight" && -s "$weight" ]]; then break; fi
+    done
+    [[ -f "$weight" && -s "$weight" ]] || { echo "Missing nonempty weights: $MERGED" >&2; exit 1; }
+    model_args=(--merged-model "$MERGED")
+    source_info="merged=$MERGED"
+else
+    BASE_MODEL="${FRAGLLM_QWEN_PATH:-$ROOT/pretrained_model/Qwen3.5-9B}"
+    require_files "$CKPT_DIR/adapter_model.safetensors" "$CKPT_DIR/adapter_config.json" \
+        "$CKPT_DIR/non_lora_trainables.pt" "$CKPT_DIR/config.json" "$BASE_MODEL/config.json" \
+        "$EVAL_STORE/index.json" "$BIOBERT_DIR/config.json"
+    model_args=(--checkpoint-dir "$CKPT_DIR" --base-model-path "$BASE_MODEL" --merge-lora)
+    source_info="checkpoint=$CKPT_DIR base=$BASE_MODEL"
+fi
 
 mkdir -p "$OUT_DIR" "$TRITON_CACHE_DIR"
 exec > >(tee -a "$OUT_DIR/run_quick_eval_z4.log") 2>&1
@@ -117,7 +133,7 @@ wait_for_child() {
     done
 }
 
-echo "Quick eval model=$MODEL_NAME python=$PY merged=$MERGED output=$OUT_DIR"
+echo "Quick eval model=$MODEL_NAME python=$PY $source_info output=$OUT_DIR"
 if [[ -f "$OUT_DIR/.infer_done" ]] && complete_predictions; then
     echo "SKIP completed inference"
 else
@@ -160,7 +176,7 @@ PYTHON
             while [[ -n "$delay" ]]; do wait_for_child; done
         fi
         CUDA_VISIBLE_DEVICES="$rank" "$PY" -u scripts/infer_fragllm_v2.py \
-            --merged-model "$MERGED" --feature-store "$EVAL_STORE" \
+            "${model_args[@]}" --feature-store "$EVAL_STORE" \
             --esm-path "$ROOT/pretrained_model/esm2_t36_3B_UR50D" "${common[@]}" \
             --max-seq-len "$MAX_SEQ_LEN" --max-new-tokens "$MAX_NEW_TOKENS" \
             --batch-size "$BATCH_SIZE" --bucket-mult "$BUCKET_MULT" --mask-threshold "$MASK_THRESHOLD" \

@@ -36,6 +36,11 @@ exec > >(tee -a "$CKPT_DIR/run_stage2_sft_v2.log") 2>&1
 TEE_PID=$!
 echo "Stage 2 python=$PY gpus=$NGPUS output=$CKPT_DIR"
 
+train_args=()
+case "${FRAGLLM_SAVE_EVAL_MILESTONES:-0}" in
+    1|true) train_args+=(--save-eval-milestones) ;;
+esac
+
 # The supervisor checks local artifacts before spawning torchrun in its own process group.
 "$PY" - "$PY" -u -m torch.distributed.run --standalone --nproc_per_node="$NGPUS" \
     scripts/train_fragllm_v2.py --stage 2 --model-path "$MODEL_PATH" --data-dir "$DATA_DIR" \
@@ -55,7 +60,7 @@ echo "Stage 2 python=$PY gpus=$NGPUS output=$CKPT_DIR"
     --hard-neg-boost "${FRAGLLM_HARD_NEG_BOOST:-1.0}" --easy-neg-boost "${FRAGLLM_EASY_NEG_BOOST:-1.0}" \
     --discovery-complex-boost "${FRAGLLM_DISC_COMPLEX_BOOST:-1.0}" \
     --max-sample-weight "${FRAGLLM_MAX_SAMPLE_WEIGHT:-0.0}" \
-    --resume -- \
+    "${train_args[@]}" --resume -- \
     "$PY" -u scripts/merge_lora_v2.py --model-path "$MODEL_PATH" --checkpoint "$CKPT_DIR" \
     --output-dir "$MERGED_DIR" --device "${FRAGLLM_MERGE_DEVICE:-cuda}" --check <<'PYTHON' &
 import json
@@ -194,6 +199,10 @@ for name in stage2_files:
 print(f"merged_dir={merged} weight_files={len(weights)} weight_bytes={sum(p.stat().st_size for p in weights)}")
 for name in ("config.json", "tokenizer.json", ".merge_verified"):
     print(f"merged/{name} bytes={(merged / name).stat().st_size}")
+milestones = ckpt / "milestones"
+if milestones.is_dir():
+    names = [p.name for p in milestones.glob("ep*_step*") if p.is_dir() and p.name.rsplit("_step", 1)[1].isdigit()]
+    print("milestones=" + json.dumps(sorted(names, key=lambda name: int(name.rsplit("_step", 1)[1]))))
 print(os.environ["DONE_MARKER"], flush=True)
 PYTHON
 SUP_PID=$!

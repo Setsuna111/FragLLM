@@ -2,14 +2,16 @@
 import argparse
 import json
 import math
+from numbers import Real
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 
 import torch
 from transformers import (AutoTokenizer, Trainer, TrainingArguments, EarlyStoppingCallback,
-                          set_seed)
+                          TrainerCallback, set_seed)
 from peft import LoraConfig, PeftModel, get_peft_model, set_peft_model_state_dict
 from safetensors.torch import load_file
 
@@ -173,6 +175,46 @@ def restore_trainables(model, directory):
         missing = [k for k in status.missing_keys if "lora_" in k]
         if missing or status.unexpected_keys:
             raise ValueError((missing, status.unexpected_keys))
+
+
+class EvalMilestoneCallback(TrainerCallback):
+    """Publish inference weights independently of Trainer checkpoint rotation."""
+
+    def __init__(self, tokenizer=None):
+        self.tokenizer = tokenizer
+
+    def on_evaluate(self, args, state, control, model=None, processing_class=None, metrics=None, **kwargs):
+        try:
+            if state.global_step > 0 and args.should_save:
+                tok = self.tokenizer if self.tokenizer is not None else processing_class
+                while not isinstance(model, (PeftModel, ProteinQwen35ForCausalLM)) and hasattr(model, "module"):
+                    model = model.module
+                self._save(args.output_dir, state, model, tok, metrics or {})
+        finally:
+            # Trainer.evaluate dispatches this event on every rank, including non-writers.
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier()
+
+    @staticmethod
+    def _save(output_dir, state, model, tok, metrics):
+        epoch = float(state.epoch) if state.epoch is not None else 0.0
+        root = Path(output_dir) / "milestones"
+        target = root / f"ep{epoch:.1f}_step{state.global_step}"
+        if target.is_dir():
+            return  # A resumed evaluation may revisit an already published step.
+        tmp = root / f".tmp_{target.name}_{os.getpid()}"
+        tmp.mkdir(parents=True)
+        try:
+            save_trainables(model, tok, tmp)
+            meta = {"step": state.global_step, "epoch": epoch}
+            meta.update({k: float(v) for k, v in metrics.items() if k.startswith("eval_")
+                         and isinstance(v, Real) and not isinstance(v, bool) and math.isfinite(v)})
+            _publish(tmp / "milestone_meta.json", meta)
+            if not target.exists():
+                os.rename(tmp, target)
+        finally:
+            if tmp.exists():
+                shutil.rmtree(tmp)
 
 
 class FragTrainer(Trainer):
@@ -414,6 +456,8 @@ def main():
     p.add_argument("--max-steps", type=int, default=-1)
     p.add_argument("--save-steps", type=int, default=0, help="checkpoint interval (0 follows evaluation)")
     p.add_argument("--save-total-limit", type=int, default=3)
+    p.add_argument("--save-eval-milestones", action="store_true",
+                   help="save inference weights at each evaluation outside checkpoint rotation")
     p.add_argument("--resume", nargs="?", const=True, help="checkpoint directory or latest")
     p.add_argument("--deepspeed", default=str(REPO_ROOT / "scripts/zero2_gpu_only.json"),
                    help="ZeRO-2 config or 'none' for plain Trainer")
@@ -488,11 +532,13 @@ def main():
         load_best_model_at_end=hf_load_best, metric_for_best_model="eval_loss", greater_is_better=False,
         save_total_limit=a.save_total_limit, logging_steps=10, report_to="none", local_rank=a.local_rank,
         deepspeed=None if a.deepspeed.lower() == "none" else a.deepspeed)
+    callbacks = [EvalMilestoneCallback(tok)] if a.save_eval_milestones else []
+    callbacks.append(EarlyStoppingCallback(early_stopping_patience=a.patience))
     trainer = FragTrainer(model=model, args=args, processing_class=tok, balanced_sampling=a.balanced_sampling,
                           length_bucket_mult=a.length_bucket_mult, sample_weights=sample_weights,
                           train_dataset=train, eval_dataset=val, data_collator=SwissProtV2Collator(tok),
                           sam_lr=a.sam_lr if a.sam_lr is not None else (1e-5 if a.stage == 1 else a.lr),
-                          callbacks=[EarlyStoppingCallback(early_stopping_patience=a.patience)])
+                          callbacks=callbacks)
     result = trainer.train(resume_from_checkpoint=resume_ckpt)
     if not args.load_best_model_at_end and trainer.state.best_model_checkpoint is not None:
         trainer._load_best_model()
