@@ -1,4 +1,5 @@
 """Swiss-Prot train/val only. All intervals are zero-based and half open."""
+from collections import Counter
 import gzip
 import json
 import math
@@ -51,6 +52,10 @@ REF_INSTRUCTIONS = (
     "Explain the function of the selected residues.",
 )
 DISCOVER = "Identify functional regions and sites in N-to-C order. Describe each, then give its location."
+DISCOVER_V3 = ("List all functional regions and sites in N-to-C order. Give only the broad "
+               "category name and location marker for each instance.")
+FT_TYPES = ("binding site", "active site", "domain", "region of interest", "site",
+            "short sequence motif", "repeat", "DNA-binding region", "zinc finger region")
 REJECTION = "No such functional region or site is present in this protein."
 
 
@@ -113,9 +118,38 @@ def _sampling_weights(rows):
 _COMPLEX_TYPES = {"domain", "repeat", "short sequence motif", "region of interest", "zinc finger region"}
 
 
+LIGAND_BANDS = ((5, 4.5), (20, 3.), (100, 2.), (500, 1.4), (math.inf, 1.1))
+
+
+def norm_ligand_key(row):
+    if (row["task"] != "referring" or row.get("split", "train") != "train"
+            or row.get("is_temporal_new")):
+        return ""
+    return (row.get("ligand_id") or row.get("ligand_name") or "").strip().lower()
+
+
+def ligand_band(count):
+    return next(i for i, (limit, _) in enumerate(LIGAND_BANDS) if count <= limit)
+
+
+def ligand_weight_report(rows, weights):
+    freq = Counter(filter(None, map(norm_ligand_key, rows)))
+    counts, mass = Counter(), Counter()
+    for r, weight in zip(rows, weights, strict=True):
+        key = norm_ligand_key(r)
+        if key:
+            band = ligand_band(freq[key])
+            counts[band] += 1
+            mass[band] += weight
+    total = sum(weights)
+    return {label: dict(n=counts[i], multiplier=LIGAND_BANDS[i][1], weight=mass[i],
+                        share=mass[i] / total if total else 0.)
+            for i, label in enumerate(("1-5", "6-20", "21-100", "101-500", ">500"))}
+
+
 def compute_sample_weights(rows, *, balanced_sampling=False, task_weights=None, ligand_boost=1.0,
                            hard_neg_boost=1.0, easy_neg_boost=1.0, discovery_complex_boost=1.0,
-                           max_weight=0.0):
+                           max_weight=0.0, ligand_freq_weighting=False):
     """Return unnormalized per-row weights, or None for the original permutation sampler."""
     task_weights = task_weights or {}
     factors = (*task_weights.values(), ligand_boost, hard_neg_boost, easy_neg_boost, discovery_complex_boost)
@@ -123,14 +157,19 @@ def compute_sample_weights(rows, *, balanced_sampling=False, task_weights=None, 
         raise ValueError("task weights and boosts must be finite and positive")
     if not math.isfinite(max_weight) or max_weight < 0:
         raise ValueError("max_weight must be finite and non-negative")
-    if max_weight == 0 and all(x == 1 for x in factors):
+    if not ligand_freq_weighting and max_weight == 0 and all(x == 1 for x in factors):
         return _sampling_weights(rows) if balanced_sampling else None
 
+    freq = Counter(filter(None, map(norm_ligand_key, rows))) if ligand_freq_weighting else None
     weights = []
     for r in rows:
         task = r["task"]
         w = task_weights.get(task, 1.0)
-        if task == "referring" and (r.get("ligand_id") or r.get("ligand_name")):
+        if task == "referring" and freq is not None:
+            key = norm_ligand_key(r)
+            if key:
+                w *= LIGAND_BANDS[ligand_band(freq[key])][1]
+        elif task == "referring" and (r.get("ligand_id") or r.get("ligand_name")):
             w *= ligand_boost
         elif task == "grounding" and not r.get("is_positive", True):
             w *= hard_neg_boost if r.get("negative_type") == "hard_same_family" else easy_neg_boost
@@ -204,7 +243,40 @@ class LengthBucketSampler(Sampler[int]):
         yield from tail
 
 
-def choose_window(row, width, train):
+class ExactBatchSampler:
+    """Global stream of micro-batches. Shard once, without Accelerate tail padding.
+
+    Equal numbers of iterations on every rank. When the tail has fewer rows
+    than ranks, redistribute the last two steps instead of replaying examples.
+    Sampling with replacement can of course draw the same row more than once.
+    """
+    batch_size = None  # dynamic batch lengths in Accelerate BatchSamplerShard
+    drop_last = False
+
+    def __init__(self, sampler, world, micro_batch):
+        self.sampler, self.world, self.micro = sampler, world, micro_batch
+        self.steps = math.ceil(len(sampler) / (world * micro_batch))
+        if len(sampler) < self.steps * world:
+            raise ValueError("too few rows for nonempty equal-step DDP without padding")
+
+    def __len__(self):
+        return self.steps * self.world
+
+    def __iter__(self):
+        draw = list(self.sampler)
+        if len(draw) != len(self.sampler):
+            raise ValueError("unexpected sampler length")
+        start = 0
+        for step in range(self.steps):
+            reserve = self.world * (self.steps - step - 1)
+            end = min(start + self.world * self.micro, len(draw) - reserve)
+            for rank in range(self.world):
+                yield draw[start + rank:end:self.world]
+            start = end
+        assert start == len(draw)
+
+
+def choose_window(row, width, train, rng=random):
     length = row["length"]
     width = min(length, width)
     limit = length - width
@@ -212,7 +284,7 @@ def choose_window(row, width, train):
     if not items:
         if targets(row) or row.get("is_positive"):
             raise ValueError("no complete target fits")
-        return (random.randint(0, limit) if train else limit // 2), []
+        return (rng.randint(0, limit) if train else limit // 2), []
     if not limit:
         return 0, items
     if row["task"] == "grounding":
@@ -224,11 +296,11 @@ def choose_window(row, width, train):
         group = max((covered(x) for x in sorted(candidates)), key=len)
         lo = max(0, max(bounds(t)[1] for t in group) - width)
         hi = min(limit, min(bounds(t)[0] for t in group))
-        start = random.randint(lo, hi) if train else (lo + hi) // 2
+        start = rng.randint(lo, hi) if train else (lo + hi) // 2
     else:
-        a, b = bounds(random.choice(items) if train else items[0])
+        a, b = bounds(rng.choice(items) if train else items[0])
         lo, hi = max(0, b - width), min(a, limit)
-        start = random.randint(lo, hi) if train else (lo if row["task"] == "discovery" else (lo + hi) // 2)
+        start = rng.randint(lo, hi) if train else (lo if row["task"] == "discovery" else (lo + hi) // 2)
     return start, [t for t in items if start <= bounds(t)[0] and bounds(t)[1] <= start + width]
 
 
@@ -251,6 +323,31 @@ def mask_for(spans, width):
             raise ValueError((a, b, width))
         mask[a:b] = True
     return mask
+
+
+def format_v3_region_hint(seq_window: str, spans: list[list[int]]) -> str:
+    coords = set()
+    for s, e in spans:
+        if not 0 <= s < e <= len(seq_window):
+            raise ValueError((s, e, len(seq_window)))
+        coords.update(range(s, e))
+    if not coords:
+        raise ValueError("empty target region")
+    indices = sorted(coords)
+    n, start, end = len(indices), indices[0], indices[-1] + 1
+    multiple = len(spans) > 1
+    location = str(start + 1) if n == 1 else f"{start+1}-{end}"
+    if n > 20:
+        suffix = ", discontinuous" if multiple else ""
+        return f"Target region ({n} aa, {location}{suffix})."
+    if multiple:
+        sites = ", ".join(f"{seq_window[i]}{i+1}" for i in indices)
+        return f"Target region ({n} aa, discontinuous): {sites}."
+    return f"Target region ({n} aa, {location}): {seq_window[start:end]}."
+
+
+def v3_referring_prompt(sequence, spans, instruction):
+    return "<region_feat>" + format_v3_region_hint(sequence, spans) + "\n" + instruction
 
 
 def chat_prefix(tokenizer, user):
@@ -288,8 +385,13 @@ def compact(row):
 
 class SwissProtV2Dataset(Dataset):
     def __init__(self, tokenizer, split="train", data_dir=None, feature_store=None,
-                 tasks=TASKS, max_seq_len=2048, max_discovery_targets=20,
-                 max_answer_tokens=1024, max_samples=None, rows=None, sequences=None):
+                 tasks=TASKS, max_seq_len=2048, max_discovery_targets=0,
+                 max_answer_tokens=1024, max_samples=None, rows=None, sequences=None,
+                 dataset_version="v2"):
+        if dataset_version not in ("v2", "v3") or max_discovery_targets < 0:
+            raise ValueError((dataset_version, max_discovery_targets))
+        self.dataset_version = dataset_version
+        max_discovery_targets = max_discovery_targets or (64 if dataset_version == "v3" else 20)
         if split not in ("train", "val"):
             raise ValueError(split)
         if data_dir is None:
@@ -341,7 +443,11 @@ class SwissProtV2Dataset(Dataset):
             ref = local_spans(items[0], start)
             if train:
                 ref = jitter(ref, width)
-            user += "<region_feat>" * 4 + "\n" + (random.choice(REF_INSTRUCTIONS) if train else REF_INSTRUCTIONS[0])
+            instruction = random.choice(REF_INSTRUCTIONS) if train else REF_INSTRUCTIONS[0]
+            if self.dataset_version == "v3":
+                user += v3_referring_prompt(sequence, ref, instruction)
+            else:
+                user += "<region_feat>" * 4 + "\n" + instruction
             answer = r["referring_description"]
             items = []
         elif task == "grounding":
@@ -350,10 +456,11 @@ class SwissProtV2Dataset(Dataset):
                 raise ValueError("positive/negative mismatch")
             answer = grounding_answer(len(items))
         else:
-            user += DISCOVER
+            v3 = self.dataset_version == "v3"
+            user += DISCOVER_V3 if v3 else DISCOVER
             lines = []
             for j, t in enumerate(items[:self.max_targets], 1):
-                entry = discovery_entry(j, t["referring_description"])
+                entry = discovery_entry(j, t["ft_type" if v3 else "referring_description"])
                 if len(encode(tok, "\n".join(lines + [entry]))) + 1 > self.answer_budget:
                     break
                 lines.append(entry)
@@ -370,6 +477,8 @@ class SwissProtV2Dataset(Dataset):
                       instance_ids=[t["instance_id"] for t in items], answer=answer,
                       input_ids=torch.tensor(prompt + reply), prompt_length=len(prompt),
                       labels=torch.tensor([-100] * len(prompt) + reply))
+        if self.dataset_version == "v3":
+            result["match_groups"] = [t["ft_type"] if task == "discovery" else "grounding" for t in items]
         if self.store is not None:
             if self.store.records[uid]["length"] != r["length"]:
                 raise ValueError(f"stale ESM record {uid}")
@@ -401,6 +510,8 @@ class SwissProtV2Collator:
         if not self.inference:
             out["labels"] = pad([r["labels"] for r in batch], -100)
             out["target_masks"] = [r["target_masks"] for r in batch]
+            if "match_groups" in batch[0]:
+                out["match_groups"] = [r["match_groups"] for r in batch]
         if cached or self.encoder is not None:
             xs = [r["protein_features"] if cached else self.encoder(r["sequence"]) for r in batch]
             if any(x.ndim != 2 or x.shape[1] != xs[0].shape[1] or x.dtype != xs[0].dtype for x in xs):

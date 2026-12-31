@@ -8,10 +8,12 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 
 import torch
 from transformers import (AutoTokenizer, Trainer, TrainingArguments, EarlyStoppingCallback,
                           TrainerCallback, set_seed)
+from transformers.trainer_utils import rotate_checkpoints
 from peft import LoraConfig, PeftModel, get_peft_model, set_peft_model_state_dict
 from safetensors.torch import load_file
 
@@ -19,10 +21,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 from dataset.swissprot_v2_dataset import (DATA, QWEN, default_data_dir, default_qwen_path,
                                          SwissProtV2Dataset, SwissProtV2Collator, weighted_sampler,
-                                         LengthBucketSampler, SPECIAL_TOKENS, TASKS, compute_sample_weights)
+                                         LengthBucketSampler, ExactBatchSampler, ligand_weight_report,
+                                         SPECIAL_TOKENS, TASKS, compute_sample_weights)
 from models.esm_feature_store import _publish
 from models.hierarchical_fragment_adapter import FRAGMENT_ADAPTER_ARCHS
 from models.protein_qwen35 import ProteinQwen35Config, ProteinQwen35ForCausalLM
+from model_grounding_segformer.protein_sam_v3 import ProteinSAMV3
 from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2
 
 LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z",
@@ -119,6 +123,8 @@ def configure_stage(model, stage, *, lora_r=32, lora_alpha=64, lora_dropout=0.1)
         raise ValueError(stage)
     for name in model.extra_modules:
         getattr(model, name).requires_grad_(True)
+    if model.config.architecture_version == "v3":
+        model.region_mask_emb.requires_grad_(True)
     model.enable_token_gradients()
     return result
 
@@ -150,7 +156,12 @@ def save_trainables(model, tokenizer, directory):
     base = backbone(model)
     if isinstance(model, PeftModel):
         model.save_pretrained(directory, save_embedding_layers=False)
-    torch.save(base.extract_non_lora_state_dict(), directory / "non_lora_trainables.pt")
+    tmp = directory / f".non_lora_{os.getpid()}.partial"
+    try:
+        torch.save(base.extract_non_lora_state_dict(), tmp)
+        os.replace(tmp, directory / "non_lora_trainables.pt")
+    finally:
+        tmp.unlink(missing_ok=True)
     base.config.save_pretrained(directory)
     tokenizer.save_pretrained(directory)
 
@@ -211,20 +222,107 @@ class EvalMilestoneCallback(TrainerCallback):
                          and isinstance(v, Real) and not isinstance(v, bool) and math.isfinite(v)})
             _publish(tmp / "milestone_meta.json", meta)
             if not target.exists():
-                os.rename(tmp, target)
+                os.replace(tmp, target)
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp)
 
 
+def lr_multiplier(step, total, schedule, minimum=.10, warmup=.05, stable=.75):
+    """Multiplier at the given completed optimizer step, shared by every parameter group."""
+    if total <= 0 or not 0 <= minimum <= 1 or schedule not in ("cosine_min_lr", "wsd"):
+        raise ValueError("invalid learning rate schedule")
+    if schedule == "wsd":
+        if not 0 <= warmup <= warmup + stable < 1:
+            raise ValueError("invalid WSD intervals")
+        warm, plateau = int(total * warmup), int(total * (warmup + stable))
+    else:
+        warm = plateau = min(total - 1, math.ceil(.06 * total))
+    if step < warm:
+        return step / warm
+    if step <= plateau:
+        return 1.
+    fraction = min(1., (step - plateau) / (total - plateau))
+    return minimum + (1 - minimum) * .5 * (1 + math.cos(math.pi * fraction))
+
+
+def activation_options(mode):
+    if mode not in ("off", "full", "selective"):
+        raise ValueError(mode)
+    options = {"use_reentrant": False}
+    if mode == "selective":
+        options["every_n_layers"] = 2
+    return options
+
+
+def configure_activation(model, mode):
+    base = backbone(model)
+    options = activation_options(mode)
+    if mode == "off":
+        base.activation_checkpointing_disable()
+    else:
+        base.activation_checkpointing_enable(options, every_n_layers=options.pop("every_n_layers", 1))
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+class SaveOnEvaluation(TrainerCallback):
+    def on_step_end(self, args, state, control, **kwargs):
+        if state.global_step == state.max_steps:
+            control.should_evaluate = True
+        if control.should_evaluate:
+            control.should_save = True
+
+
+class PlateauCheckpoint(TrainerCallback):
+    """Request a normal all-rank save, then publish a rotation-independent snapshot."""
+    def __init__(self, fraction):
+        self.fraction = fraction
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if int(state.max_steps * self.fraction) <= 0:
+            raise ValueError("WSD plateau ends before the first optimizer step")
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if state.global_step == int(state.max_steps * self.fraction):
+            control.should_save = True
+
+    def on_save(self, args, state, control, **kwargs):
+        if state.global_step != int(state.max_steps * self.fraction):
+            return
+        root = Path(args.output_dir)
+        source, dest = root / f"checkpoint-{state.global_step}", root / "plateau_checkpoint"
+        try:
+            if args.should_save and dest.exists():
+                meta = json.loads((dest / "meta.json").read_bytes())
+                if meta["step"] != state.global_step or meta["total_steps"] != state.max_steps:
+                    raise ValueError(f"unrelated plateau snapshot in {dest}")
+            if args.should_save and not dest.exists():
+                with tempfile.TemporaryDirectory(dir=root, prefix=".plateau_") as work:
+                    tmp = Path(work) / "snapshot"
+                    shutil.copytree(source, tmp, copy_function=_link_or_copy)
+                    _publish(tmp / "meta.json", dict(step=state.global_step, total_steps=state.max_steps,
+                                                     epoch=state.epoch, fraction=self.fraction))
+                    os.replace(tmp, dest)
+        finally:
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier()
+
+
 class FragTrainer(Trainer):
     """Trainer keeps optimizer/RNG/scheduler or DeepSpeed checkpoints separately."""
     def __init__(self, *args, sam_lr, balanced_sampling=False, length_bucket_mult=0,
-                 sample_weights=None, **kwargs):
+                 sample_weights=None, schedule="cosine", minimum=.10, warmup=.05, stable=.75, **kwargs):
         if length_bucket_mult < 0:
             raise ValueError("length_bucket_mult must be non-negative")
         super().__init__(*args, **kwargs)
         self.sam_lr = sam_lr
+        self.schedule = (schedule, minimum, warmup, stable)
         self.balanced_sampling = balanced_sampling
         self.sample_weights = sample_weights
         self.length_bucket_mult = length_bucket_mult
@@ -233,6 +331,26 @@ class FragTrainer(Trainer):
         self._train_parts = torch.zeros(4 if log_repulsion else 3, device=self.args.device, dtype=torch.float64)
         self._eval_parts = None
         self._pending_parts = {}
+
+    def create_scheduler(self, num_training_steps, optimizer=None):
+        if self.schedule[0] == "cosine":
+            return super().create_scheduler(num_training_steps, optimizer)
+        if self.lr_scheduler is None:
+            self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+                optimizer if optimizer is not None else self.optimizer,
+                lambda step: lr_multiplier(step, num_training_steps, *self.schedule))
+            self._created_lr_scheduler = True
+        return self.lr_scheduler
+
+    def get_train_dataloader(self):
+        if self.args.world_size == 1 or getattr(self.train_dataset, "dataset_version", "v2") != "v3":
+            return super().get_train_dataloader()
+        batches = ExactBatchSampler(self._get_train_sampler(), self.args.world_size, self._train_batch_size)
+        loader = torch.utils.data.DataLoader(self.train_dataset, batch_sampler=batches,
+                                             num_workers=self.args.dataloader_num_workers,
+                                             pin_memory=self.args.dataloader_pin_memory,
+                                             collate_fn=self.data_collator)
+        return self.accelerator.prepare(loader)
 
     def _get_train_sampler(self, train_dataset=None):
         if not self.length_bucket_mult and not self.balanced_sampling and self.sample_weights is None:
@@ -316,6 +434,46 @@ class FragTrainer(Trainer):
                                                betas=(0.9, 0.98), eps=1e-6, foreach=False)
         return self.optimizer
 
+    def _get_output_dir(self, trial):
+        return getattr(self, "_staging", None) or super()._get_output_dir(trial)
+
+    def _save_checkpoint(self, model, trial):
+        if self.model.config.architecture_version != "v3" and self.schedule[0] == "cosine":
+            return super()._save_checkpoint(model, trial)
+        # Let Trainer/ZeRO write *all* ranks into one private shared directory.
+        # Restore the published best path before writing the final Trainer state.
+        root = Path(self._get_output_dir(trial))
+        writer = self.args.should_save
+        staging = [tempfile.mkdtemp(prefix=".saving_", dir=root) if writer else None]
+        dist = torch.distributed
+        if dist.is_initialized():
+            dist.broadcast_object_list(staging, src=0)
+        self._staging = staging[0]
+        name = f"checkpoint-{self.state.global_step}"
+        tmp, dest = Path(self._staging) / name, root / name
+        try:
+            try:
+                super()._save_checkpoint(model, trial)
+            finally:
+                self._staging = None
+                if dist.is_initialized():
+                    dist.barrier()
+            if self.state.best_global_step == self.state.global_step:
+                self.state.best_model_checkpoint = str(dest)
+            if writer:
+                self.state.save_to_json(str(tmp / "trainer_state.json"))
+                _publish(tmp / "schedule.json", dict(schedule=self.schedule, total_steps=self.state.max_steps,
+                                                     lr=self.lr_scheduler.get_last_lr()))
+                if dest.exists():
+                    os.replace(dest, Path(self._staging) / "old")
+                os.replace(tmp, dest)
+                rotate_checkpoints(str(root), self.args.save_total_limit, self.state.best_model_checkpoint)
+        finally:
+            if writer:
+                shutil.rmtree(staging[0], ignore_errors=True)
+            if dist.is_initialized():
+                dist.barrier()
+
     def _save(self, output_dir=None, state_dict=None):
         if self.args.should_save:
             save_trainables(self.model, self.processing_class, output_dir or self.args.output_dir)
@@ -330,7 +488,7 @@ class FragTrainer(Trainer):
 EVAL_LOSSES = ("eval_loss", "eval_ce_loss", "eval_position_loss")
 
 
-def write_stage_summary(trainer, stage, metrics):
+def write_stage_summary(trainer, stage, metrics, export_final=False):
     if not trainer.is_world_process_zero():
         return
     state = trainer.state
@@ -343,7 +501,12 @@ def write_stage_summary(trainer, stage, metrics):
     summary = dict(stage=stage, global_step=state.global_step, best_model_checkpoint=checkpoint,
                    best_metric=state.best_metric, eval_history=history, trainable_params=count,
                    train_runtime=metrics["train_runtime"], train_loss=metrics["train_loss"])
-    summary.update({k: best.get(k) for k in EVAL_LOSSES})
+    if export_final:
+        selected = next((r for r in reversed(history) if r["step"] == state.global_step), {})
+        summary["exported_step"] = state.global_step
+    else:
+        selected = best
+    summary.update({k: selected.get(k) for k in EVAL_LOSSES})
     _publish(Path(trainer.args.output_dir) / f"stage{stage}_summary.json", summary)
     print(f"STAGE{stage}_SUMMARY global_step={state.global_step} trainable_params={count}")
     for entry in history:
@@ -367,7 +530,10 @@ def audit_stage1(directory, expected_params=None):
         expected[name] = (5, cfg.hidden_size)
     meta_params = sum(math.prod(shape) for shape in expected.values())
     dims = (cfg.hidden_size, cfg.esm_dim, cfg.adapter_dim, cfg.sam_intermediate, cfg.protein_heads)
-    if cfg.fragment_adapter_arch == "default" and dims == (4096, 2560, 2048, 1280, 8):
+    if cfg.architecture_version == "v3":
+        expected["region_mask_emb"] = (cfg.hidden_size,)
+        meta_params += cfg.hidden_size
+    elif cfg.fragment_adapter_arch == "default" and dims == (4096, 2560, 2048, 1280, 8):
         assert meta_params == 313_712_401, f"Unexpected default Stage 1 parameter count: {meta_params}"
     target_params = meta_params if expected_params is None else expected_params
 
@@ -402,6 +568,9 @@ def audit_stage1(directory, expected_params=None):
         count += value.numel()
     if count != target_params:
         raise ValueError(f"Stage 1 trainable parameters: {count}, expected {target_params}")
+    if cfg.architecture_version == "v3":
+        print("architecture_version=v3 trainable_params", count, flush=True)
+        return summary
     weight = state["fragment_adapter.out_layer_norm.weight"].float()
     print(f"fragment_adapter_arch={cfg.fragment_adapter_arch} out_layer_norm.weight "
           f"mean={weight.mean().item():.6f} l2={weight.norm().item():.6f}", flush=True)
@@ -425,6 +594,17 @@ def main():
     p.add_argument("--feature-store", required=True)
     p.add_argument("--stage0", type=Path, help="Stage 0 best.pt")
     p.add_argument("--stage1", type=Path, help="Stage 1 export directory")
+    p.add_argument("--architecture-version", choices=("v2", "v3"))
+    p.add_argument("--dataset-version", choices=("v2", "v3"), help="defaults to the model version (v2 for a fresh run)")
+    p.add_argument("--max-discovery-targets", type=int, default=0)
+    p.add_argument("--ligand-freq-weighting", action="store_true")
+    p.add_argument("--lr-scheduler", choices=("cosine", "cosine_min_lr", "wsd"), default="cosine")
+    p.add_argument("--min-lr-ratio", type=float, default=.10)
+    p.add_argument("--wsd-warmup-ratio", type=float, default=.05)
+    p.add_argument("--wsd-stable-ratio", type=float, default=.75)
+    p.add_argument("--save-plateau-checkpoint", action="store_true")
+    p.add_argument("--activation-checkpointing", choices=("full", "selective", "off"), default="full")
+    p.add_argument("--no-load-best-at-end", action="store_true")
     p.add_argument("--fragment-adapter-arch", choices=FRAGMENT_ADAPTER_ARCHS, default="default",
                    help="Stage 1 architecture (resume and Stage 2 inherit the saved config)")
     p.add_argument("--output-dir", required=True)
@@ -464,6 +644,11 @@ def main():
     p.add_argument("--local_rank", "--local-rank", type=int, default=-1)
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
+    if a.max_discovery_targets < 0 or not 0 <= a.min_lr_ratio <= 1:
+        p.error("invalid discovery limit or minimum LR")
+    plateau = a.wsd_warmup_ratio + a.wsd_stable_ratio
+    if not 0 <= a.wsd_warmup_ratio <= plateau < 1:
+        p.error("invalid WSD intervals")
     if a.epochs is None:
         a.epochs = 1.0 if a.stage == 1 else 3.0
     for key in ("epochs", "lora_r", "lora_alpha", "position_loss_weight", "referring_weight",
@@ -486,19 +671,37 @@ def main():
         p.error("--save-total-limit must be positive")
     world = distributed_world_size()
     resume_ckpt = resolve_resume_checkpoint(a.resume, a.output_dir)
+    if resume_ckpt and (Path(resume_ckpt) / "schedule.json").is_file():
+        saved = json.loads((Path(resume_ckpt) / "schedule.json").read_bytes())
+        (a.lr_scheduler, a.min_lr_ratio, a.wsd_warmup_ratio, a.wsd_stable_ratio) = saved["schedule"]
+        plateau = a.wsd_warmup_ratio + a.wsd_stable_ratio
     if resume_ckpt is None and not (a.stage0 if a.stage == 1 else a.stage1):
         p.error(f"no valid checkpoint: provide --stage{a.stage - 1} to initialize stage {a.stage}")
+    if a.save_plateau_checkpoint and (a.lr_scheduler != "wsd" or not plateau):
+        p.error("--save-plateau-checkpoint requires WSD with a nonempty plateau")
     arch = resolve_fragment_adapter_arch(a.stage, a.fragment_adapter_arch, a.stage1, resume_ckpt)
+    source = resume_ckpt or (a.stage1 if a.stage == 2 else None)
+    version = a.architecture_version or "v2"
+    if source:
+        saved_version = ProteinQwen35Config.from_pretrained(source, local_files_only=True).architecture_version
+        if a.architecture_version and saved_version != version:
+            p.error("architecture conflicts with the saved model")
+        version = saved_version
+    a.dataset_version = a.dataset_version or version
+    if version != a.dataset_version:
+        p.error(f"{version} requires --dataset-version {version}")
     set_seed(a.seed)
     # DeepSpeed ZeRO-2 flat BF16 parameter buffers do not 16-byte-align individual tensors;
     # splitting 2D/1D groups for weight_decay shifts MultiheadAttention weights/biases onto
     # addresses that crash PyTorch eval-only _native_multi_head_attention fast path on CUDA.
     torch.backends.mha.set_fastpath_enabled(False)
     tok = AutoTokenizer.from_pretrained(a.model_path, local_files_only=True)
-    model = ProteinQwen35ForCausalLM.from_qwen35_pretrained(a.model_path, tok, fragment_adapter_arch=arch)
+    model = ProteinQwen35ForCausalLM.from_qwen35_pretrained(a.model_path, tok, fragment_adapter_arch=arch,
+                                                              architecture_version=version)
     if resume_ckpt is None:
         if a.stage == 1:
-            model.protein_sam.load_state_dict(ProteinSAMV2.load_model(a.stage0).state_dict())
+            sam_cls = ProteinSAMV3 if version == "v3" else ProteinSAMV2
+            model.protein_sam.load_state_dict(sam_cls.load_model(a.stage0).state_dict())
         else:
             restore_trainables(model, a.stage1)
     if a.position_loss_weight is not None:
@@ -506,26 +709,35 @@ def main():
     model.config.disjoint_mask_repulsion = a.disjoint_mask_repulsion
     model = configure_stage(model, a.stage, lora_r=a.lora_r, lora_alpha=a.lora_alpha,
                             lora_dropout=a.lora_dropout)
-    train, val = [SwissProtV2Dataset(tok, split, a.data_dir, a.feature_store, max_seq_len=a.max_seq_len)
+    train, val = [SwissProtV2Dataset(tok, split, a.data_dir, a.feature_store, max_seq_len=a.max_seq_len,
+                                       dataset_version=a.dataset_version, max_discovery_targets=a.max_discovery_targets)
                   for split in ("train", "val")]
     train_rows = getattr(train, "rows", train)
     sample_weights = compute_sample_weights(
         train_rows, balanced_sampling=a.balanced_sampling,
         task_weights={task: getattr(a, task + "_weight") for task in TASKS},
         ligand_boost=a.ligand_boost, hard_neg_boost=a.hard_neg_boost, easy_neg_boost=a.easy_neg_boost,
-        discovery_complex_boost=a.discovery_complex_boost, max_weight=a.max_sample_weight)
+        discovery_complex_boost=a.discovery_complex_boost, max_weight=a.max_sample_weight,
+        ligand_freq_weighting=a.ligand_freq_weighting)
     if sample_weights is not None and int(os.environ.get("RANK", "0")) == 0:
         log_task_shares(train_rows, sample_weights)
+        if a.ligand_freq_weighting:
+            print("ligand_bands", json.dumps(ligand_weight_report(train_rows, sample_weights)), flush=True)
     eval_steps, save_steps = compute_eval_and_save_steps(
         len(train), a.batch_size, a.grad_accum, world, a.max_steps, a.save_steps)
     # Transformers 5.24.1 requires this direction of divisibility for automatic reload.
-    hf_load_best = (save_steps % eval_steps == 0)
+    hf_load_best = not a.no_load_best_at_end and (save_steps % eval_steps == 0)
+    if version == "v3":
+        # Keep evaluations independent of wall-clock driven checkpoint cadence.
+        eval_steps = compute_eval_save_steps(len(train), a.batch_size, a.grad_accum, world, a.max_steps)
+        hf_load_best = False
     args = TrainingArguments(
         output_dir=a.output_dir, num_train_epochs=a.epochs, max_steps=a.max_steps,
         per_device_train_batch_size=a.batch_size, per_device_eval_batch_size=a.batch_size,
         dataloader_num_workers=a.workers, gradient_accumulation_steps=a.grad_accum,
         learning_rate=a.lr, weight_decay=a.weight_decay, warmup_steps=.06, lr_scheduler_type="cosine",
-        bf16=True, activation_checkpointing=True, activation_checkpointing_kwargs={"use_reentrant": False},
+        bf16=True, activation_checkpointing=a.activation_checkpointing != "off",
+        activation_checkpointing_kwargs=activation_options(a.activation_checkpointing),
         remove_unused_columns=False, label_names=["labels"], prediction_loss_only=True,
         ddp_find_unused_parameters=False, average_tokens_across_devices=False, seed=a.seed,
         eval_strategy="steps", eval_steps=eval_steps, save_strategy="steps", save_steps=save_steps,
@@ -533,17 +745,23 @@ def main():
         save_total_limit=a.save_total_limit, logging_steps=10, report_to="none", local_rank=a.local_rank,
         deepspeed=None if a.deepspeed.lower() == "none" else a.deepspeed)
     callbacks = [EvalMilestoneCallback(tok)] if a.save_eval_milestones else []
-    callbacks.append(EarlyStoppingCallback(early_stopping_patience=a.patience))
+    if version == "v3":
+        callbacks.append(SaveOnEvaluation())
+    if not a.no_load_best_at_end:
+        callbacks.append(EarlyStoppingCallback(early_stopping_patience=a.patience))
+    if a.save_plateau_checkpoint:
+        callbacks.append(PlateauCheckpoint(plateau))
     trainer = FragTrainer(model=model, args=args, processing_class=tok, balanced_sampling=a.balanced_sampling,
                           length_bucket_mult=a.length_bucket_mult, sample_weights=sample_weights,
                           train_dataset=train, eval_dataset=val, data_collator=SwissProtV2Collator(tok),
                           sam_lr=a.sam_lr if a.sam_lr is not None else (1e-5 if a.stage == 1 else a.lr),
-                          callbacks=callbacks)
+                          schedule=a.lr_scheduler, minimum=a.min_lr_ratio, warmup=a.wsd_warmup_ratio,
+                          stable=a.wsd_stable_ratio, callbacks=callbacks)
     result = trainer.train(resume_from_checkpoint=resume_ckpt)
-    if not args.load_best_model_at_end and trainer.state.best_model_checkpoint is not None:
+    if not a.no_load_best_at_end and not args.load_best_model_at_end and trainer.state.best_model_checkpoint is not None:
         trainer._load_best_model()
     trainer.save_model(a.output_dir)
-    write_stage_summary(trainer, a.stage, result.metrics)
+    write_stage_summary(trainer, a.stage, result.metrics, export_final=a.no_load_best_at_end)
 
 
 if __name__ == "__main__":

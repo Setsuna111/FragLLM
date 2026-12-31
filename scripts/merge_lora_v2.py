@@ -51,11 +51,15 @@ def export_merged(model, tokenizer, output, check=True, batch=None):
     if batch is None:
         cfg = base.config
         batch = dict(input_ids=torch.tensor([[cfg.protein_seq_id] * 3 +
-                      [cfg.region_feat_id] * 4 + [cfg.frag_position_id]], device=device),
+                      [cfg.region_feat_id] * (1 if cfg.architecture_version == "v3" else 4) + [cfg.frag_position_id]], device=device),
                      protein_features=torch.linspace(-1, 1, 3 * cfg.esm_dim, device=device,
                                                      dtype=dtype).view(1, 3, -1),
                      protein_attention_mask=torch.ones(1, 3, device=device, dtype=torch.bool),
                      position_refs=[[(0, 1), (2, 3)]])
+    if check and base.config.architecture_version == "v3":
+        for key, tensor in base.extract_non_lora_state_dict().items():
+            if not torch.isfinite(tensor).all():
+                raise ValueError(f"non-finite trainable: {key}")
     before = probe(model.eval(), batch) if check else None
     merged = merge_projections(model).eval()
     split_logits = probe(merged, batch) if check else None
@@ -83,13 +87,20 @@ def export_merged(model, tokenizer, output, check=True, batch=None):
     assert not info["missing_keys"] and not info["unexpected_keys"], info
     saved = reloaded.state_dict()
     for k, v in merged.state_dict().items():
+        if merged.config.architecture_version == "v3":
+            for part in v.flatten().split(16 << 20):
+                if not torch.isfinite(part).all():
+                    raise ValueError(f"non-finite merged tensor: {k}")
         if not torch.equal(v, saved[k]):
             raise AssertionError(f"reload changed {k}")
     # Checkpoints omit requires_grad. For a strided last-token slice PyTorch
     # can choose a different bf16 matmul for a trainable head even in no_grad.
     # Compare the same frozen inference model on both sides of serialization.
     final = probe(reloaded.eval().requires_grad_(False).to(device), batch)
-    torch.testing.assert_close(after, final, atol=1e-5, rtol=1e-5)
+    if merged.config.architecture_version == "v3":
+        assert torch.equal(after, final) and (after - final).abs().max().item() == 0.
+    else:
+        torch.testing.assert_close(after, final, atol=1e-5, rtol=1e-5)
     return {"collapse_max_abs": (split_logits - after).abs().max().item(),
             "merge_max_abs": (after - before).abs().max().item(),
             "merge_mean_abs": merge_mean,
@@ -106,8 +117,13 @@ def main():
     a = p.parse_args()
     tok = AutoTokenizer.from_pretrained(a.checkpoint, local_files_only=True)
     ckpt_cfg = ProteinQwen35Config.from_pretrained(a.checkpoint, local_files_only=True)
-    base = ProteinQwen35ForCausalLM.from_qwen35_pretrained(
-        a.model_path, tok, fragment_adapter_arch=ckpt_cfg.fragment_adapter_arch)
+    options = dict(fragment_adapter_arch=ckpt_cfg.fragment_adapter_arch)
+    if ckpt_cfg.architecture_version == "v3":
+        torch.backends.mha.set_fastpath_enabled(False)
+        for name in ("architecture_version", "esm_dim", "adapter_dim", "adapter_dropout",
+                     "sam_intermediate", "protein_heads", "ce_loss_weight", "position_loss_weight"):
+            options[name] = getattr(ckpt_cfg, name)
+    base = ProteinQwen35ForCausalLM.from_qwen35_pretrained(a.model_path, tok, **options)
     model = merge_model(base, a.checkpoint).to(a.device)
     print(export_merged(model, tok, a.output_dir, a.check))
 

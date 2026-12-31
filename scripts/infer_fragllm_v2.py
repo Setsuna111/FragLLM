@@ -13,7 +13,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dataset.swissprot_v2_dataset import (
-    DISCOVER, REF_INSTRUCTIONS, REJECTION, SPECIAL_TOKENS, TASKS, SwissProtV2Collator,
+    DISCOVER, DISCOVER_V3, FT_TYPES, v3_referring_prompt, REF_INSTRUCTIONS, REJECTION, SPECIAL_TOKENS, TASKS, SwissProtV2Collator,
     bind_tokens, bounds, chat_prefix, choose_window, default_data_dir, default_qwen_path,
     encode, fits, grounding_answer, json_lines, local_spans)
 from models.esm_feature_store import ESMFeatureStore
@@ -60,7 +60,7 @@ def load_model(args):
         from scripts.train_fragllm_v2 import restore_trainables
         config = root / "config.json"
         saved = json.loads(config.read_bytes()) if config.exists() else {}
-        fields = ("fragment_adapter_arch", "esm_dim", "adapter_dim", "adapter_dropout",
+        fields = ("architecture_version", "fragment_adapter_arch", "esm_dim", "adapter_dim", "adapter_dropout",
                   "sam_intermediate", "protein_heads", "ce_loss_weight", "position_loss_weight")
         overrides = {k: saved[k] for k in fields if k in saved}
         model = ProteinQwen35ForCausalLM.from_qwen35_pretrained(
@@ -79,6 +79,8 @@ def load_model(args):
                 model = merge_projections(peft_model.eval())
             else:
                 model = peft_model.get_base_model()
+    if _is_v3(model):
+        torch.backends.mha.set_fastpath_enabled(False)
     model.config.use_cache = True
     return model.eval().requires_grad_(False).to(args.device), tok
 
@@ -202,9 +204,18 @@ class _Sample:
     outputs: list = field(default_factory=list)
 
 
-def _prepare_window(tok, row, sequence, start, ref, args):
+def _is_v3(model):
+    return getattr(getattr(model, "config", None), "architecture_version", "v2") == "v3"
+
+
+def _prepare_window(tok, row, sequence, start, ref, args, v3=False):
     end = min(len(sequence), start + args.max_seq_len)
-    ids = prompt_ids(tok, row, end - start, args.ref_instruction)
+    if v3 and row["task"] != "grounding":
+        user = (v3_referring_prompt(sequence[start:end], ref, REF_INSTRUCTIONS[args.ref_instruction])
+                if row["task"] == "referring" else DISCOVER_V3)
+        ids = torch.tensor(chat_prefix(tok, SEQ * (end - start) + "\n" + user))
+    else:
+        ids = prompt_ids(tok, row, end - start, args.ref_instruction)
     return dict(input_ids=ids, prompt_length=len(ids), sequence=sequence[start:end],
                 window_start=start, position_ref=ref)
 
@@ -239,7 +250,7 @@ def _generate_batch(model, tok, features, group, args):
 
 
 def generate_window(model, tok, row, sequence, features, start, ref, args):
-    window = _prepare_window(tok, row, sequence, start, ref, args)
+    window = _prepare_window(tok, row, sequence, start, ref, args, _is_v3(model))
     group = [(_Sample(row, sequence, 1), window)]
     _, _, result = next(_generate_batch(model, tok, features, group, args))
     return result
@@ -335,7 +346,53 @@ def _aggregate(row, outputs, threshold):
                 abstain_score=min(scores, default=0.), pred_instances=instances)
 
 
-def _pending_windows(tok, samples, args):
+def v3_candidates(outputs, threshold):
+    """Greedy NMS in full protein coordinates, including duplicates in the same window."""
+    entries = []
+    for start, text, masks, _ in outputs:
+        entries.extend(discovery_entries(text, masks, start, threshold))
+    names = {name.casefold(): name for name in FT_TYPES}
+    kept = []
+    for start, item in sorted(entries, key=lambda pair: -pair[1]["score"]):
+        category = names.get(item["text"].casefold())
+        if category is None:
+            continue
+        coords = {i for a, b in item["spans"] for i in range(a, b)}
+        if any(other == category and 100 * len(coords & old) >= 85 * len(coords | old)
+               for other, old, _, _ in kept):
+            continue
+        item["text"] = category
+        kept.append((category, coords, start, item))
+    return sorted(((start, item) for _, _, start, item in kept), key=lambda pair: pair[1]["spans"][0])
+
+
+def describe_candidates(model, tok, features, completed, args):
+    """Reuse the winning window for each region. Bucket across proteins for Step B."""
+    pending, results = [], []
+    for sample in completed:
+        row = sample.row
+        instances = []
+        for origin, item in v3_candidates(sample.outputs, args.mask_threshold):
+            instances.append(item)
+            ref = local_spans(item, origin)
+            request = _Sample(dict(uid=row["uid"], sample_id=row["sample_id"], task="referring"),
+                              sample.sequence, window_count=1, outputs=[item])
+            window = _prepare_window(tok, request.row, sample.sequence, origin, ref, args, True)
+            pending.append((request, window))
+        sample.outputs.clear()
+        results.append(dict(uid=row["uid"], sample_id=row["sample_id"], task="discovery",
+                            pred_instances=instances, pred_abstain=False, abstain_score=0.))
+    pending.sort(key=lambda pair: pair[1]["prompt_length"])
+    size = getattr(args, "batch_size", 1)
+    for i in range(0, len(pending), size):
+        for request, _, (text, _, _) in _generate_batch(model, tok, features, pending[i:i+size], args):
+            # Retain the predicted category on empty generation, never substitute gold text.
+            if text:
+                request.outputs[0]["text"] = text
+    yield from results
+
+
+def _pending_windows(tok, samples, args, v3=False):
     for row, sequence in samples:
         if len(sequence) != row["length"] or not sequence:
             raise ValueError(f"Sequence length mismatch for {row['uid']}")
@@ -345,7 +402,7 @@ def _pending_windows(tok, samples, args):
             # Mark the last window before sorting without buffering a long protein.
             if row["task"] == "referring" or start + args.max_seq_len >= len(sequence):
                 sample.window_count = count
-            yield sample, _prepare_window(tok, row, sequence, start, ref, args)
+            yield sample, _prepare_window(tok, row, sequence, start, ref, args, v3)
 
 
 @torch.inference_mode()
@@ -353,17 +410,24 @@ def predict_rows(model, tok, features, samples, args):
     """Stream completed predictions for one task, even when a sample spans buckets."""
     size = getattr(args, "batch_size", 1)
     limit = size * getattr(args, "bucket_mult", 16) if size > 1 else 1
-    pending = _pending_windows(tok, samples, args)
+    v3 = _is_v3(model)
+    pending = _pending_windows(tok, samples, args, v3)
     while block := list(islice(pending, limit)):
+        completed = []
         block.sort(key=lambda pair: pair[1]["prompt_length"])
         for i in range(0, len(block), size):
             group = block[i:i + size]
             for sample, start, result in _generate_batch(model, tok, features, group, args):
                 sample.outputs.append((start, *result))
                 if len(sample.outputs) == sample.window_count:
+                    if v3 and sample.row["task"] == "discovery":
+                        completed.append(sample)
+                        continue
                     item = _aggregate(sample.row, sample.outputs, args.mask_threshold)
                     sample.outputs.clear()
                     yield item
+        if completed:
+            yield from describe_candidates(model, tok, features, completed, args)
         block.clear()
 
 

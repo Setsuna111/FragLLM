@@ -11,6 +11,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from dataset.swissprot_v2_dataset import SPECIAL_TOKENS, bind_tokens
 from model_grounding_segformer.protein_sam_v2 import ProteinSAMV2, decode_masks_to_spans
+from model_grounding_segformer.protein_sam_v3 import ProteinSAMV3
 from models.hierarchical_fragment_adapter import FRAGMENT_ADAPTER_ARCHS, HierarchicalFragmentAdapter
 
 
@@ -83,13 +84,16 @@ class ProteinQwen35Config(Qwen3_5TextConfig):
     def __init__(self, esm_dim=2560, adapter_dim=2048, adapter_dropout=.1,
                  sam_intermediate=1280, protein_heads=8, ce_loss_weight=1.,
                  position_loss_weight=5., fragment_adapter_arch="default",
-                 disjoint_mask_repulsion: float = 0.0, **kwargs):
+                 disjoint_mask_repulsion: float = 0.0, architecture_version: str = "v2", **kwargs):
+        if architecture_version not in ("v2", "v3"):
+            raise ValueError(f"Invalid architecture_version: {architecture_version!r}")
         if fragment_adapter_arch not in FRAGMENT_ADAPTER_ARCHS:
             raise ValueError(f"Invalid fragment_adapter_arch: {fragment_adapter_arch!r}")
         kwargs.pop("model_type", None)
         super().__init__(**kwargs)
         self.esm_dim, self.adapter_dim = esm_dim, adapter_dim
         self.adapter_dropout, self.sam_intermediate = adapter_dropout, sam_intermediate
+        self.architecture_version = architecture_version
         self.protein_heads = protein_heads
         self.fragment_adapter_arch = fragment_adapter_arch
         self.ce_loss_weight, self.position_loss_weight = ce_loss_weight, position_loss_weight
@@ -186,6 +190,13 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
             super().__init__(config)
         d, h = config.esm_dim, config.hidden_size
         self.modality_adapter = ModalityAdapterV2(d, config.adapter_dim, h, config.adapter_dropout)
+        if config.architecture_version == "v3":
+            self.extra_modules = ("modality_adapter", "region_pool_adapter", "protein_sam")
+            self.fragment_adapter = None
+            self.region_mask_emb = nn.Parameter(torch.zeros(h))
+            self.region_pool_adapter = ModalityAdapterV2(d, config.adapter_dim, h, config.adapter_dropout)
+            self.protein_sam = ProteinSAMV3(d, h, config.protein_heads, 2, config.sam_intermediate)
+            return
         self.fragment_adapter = HierarchicalFragmentAdapter(
             d, h, 4, config.protein_heads, 2, .1, arch=config.fragment_adapter_arch)
         self.protein_sam = ProteinSAMV2(d, h, config.protein_heads, 2, config.sam_intermediate)
@@ -206,6 +217,11 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
         if tokenizer is not None:
             model.bind_special_tokens(tokenizer)
         return model
+
+    @property
+    def protein_adapter(self):
+        # Keep one registered module and the original serialized prefix.
+        return self.modality_adapter
 
     @property
     def token_tables(self):
@@ -252,6 +268,8 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
 
     def extract_non_lora_state_dict(self):
         result = {}
+        if self.config.architecture_version == "v3":
+            result["region_mask_emb"] = self.region_mask_emb.detach().cpu().clone()
         for name, w in zip(("embed_tokens", "lm_head"), self.token_tables):
             # Clone slices: torch.save otherwise serializes the full underlying storage.
             result[name + ".new_rows"] = w.detach().to("cpu", copy=True)
@@ -263,6 +281,11 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
     @torch.no_grad()
     def load_non_lora(self, state):
         state = dict(state)
+        if self.config.architecture_version == "v3":
+            highlight = state.pop("region_mask_emb")
+            if highlight.shape != self.region_mask_emb.shape:
+                raise ValueError("invalid region_mask_emb")
+            self.region_mask_emb.copy_(highlight)
         for name, w in zip(("embed_tokens", "lm_head"), self.token_tables):
             rows = state.pop(name + ".new_rows")
             assert rows.shape == (5, self.config.hidden_size)
@@ -288,6 +311,32 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
         refs = [None] * len(ids) if refs is None else refs
         assert len(refs) == len(ids)
         region = ids == cfg.region_feat_id
+        if cfg.architecture_version == "v3":
+            expected = lengths.new_tensor([int(r is not None) for r in refs])
+            assert torch.equal(region.sum(1), expected), "region_feat slots"
+            pooled = []
+            for i, (ref, width) in enumerate(zip(refs, lengths.tolist())):
+                if ref is None:
+                    continue
+                if len(ref) == 2 and isinstance(ref[0], int):
+                    ref = [ref]
+                if not ref:
+                    raise ValueError("empty region")
+                fg = torch.zeros(width, dtype=torch.bool, device=x.device)
+                for a, b in ref:
+                    if not 0 <= a < b <= width:
+                        raise ValueError((a, b, width))
+                    fg[a:b] = True
+                slots = seq_slots[i].nonzero().flatten()[fg]
+                embed[i, slots] = embed[i, slots] + self.region_mask_emb.to(embed.dtype)
+                pooled.append(features[i, :width][fg].float().mean(0))
+            if pooled:
+                means = torch.stack(pooled).to(self.region_pool_adapter[0].weight.dtype)
+                embed[region] = self.region_pool_adapter(means).to(embed.dtype)
+            elif torch.is_grad_enabled():
+                dummy = self.region_pool_adapter(x.new_zeros((1, x.size(-1))))
+                embed = embed + 0. * (dummy.sum() + self.region_mask_emb.sum()).to(embed.dtype)
+            return embed
         expected = region.new_tensor([4 if ref is not None else 0 for ref in refs], dtype=torch.long)
         assert torch.equal(region.sum(1), expected), "region_feat slots"
         for i, ref in enumerate(refs):
@@ -298,10 +347,31 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
             embed = embed + 0. * dummy.sum()
         return embed
 
+    def _packed_sam(self, features, valid, prompts, counts, targets=None, groups=None):
+        """Pack in protein/marker order, keeping only proteins with positive queries."""
+        rows = [i for i, count in enumerate(counts) if count]
+        sizes = [counts[i] for i in rows]
+        packed = nn.utils.rnn.pad_sequence(prompts.split(sizes), batch_first=True)
+        lengths = torch.tensor(sizes, device=features.device)
+        keep = torch.arange(max(sizes), device=features.device) < lengths[:, None]
+        options = {}
+        if targets is not None:
+            labels = torch.zeros((*keep.shape, valid.size(1)), device=valid.device, dtype=torch.bool)
+            lengths = valid.sum(1).tolist()
+            for i, b in enumerate(rows):
+                assert all(len(t) == lengths[b] for t in targets[b]), "target length"
+                labels[i, :sizes[i], :lengths[b]] = torch.stack(targets[b]).to(valid.device)
+            options.update(residue_labels=labels, match_groups=None if groups is None else [groups[b] for b in rows])
+        out = self.protein_sam(features[rows], valid[rows], packed, query_mask=keep, **options)
+        out["mask_probs"] = out["mask_probs"][keep]
+        if targets is not None:
+            out["truth"] = labels[keep]
+        return out
+
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, cache=None,
                 inputs_embeds=None, labels=None, use_cache=None, logits_to_keep=0,
                 protein_features=None, protein_attention_mask=None, position_refs=None,
-                target_masks=None, window_start=None, past_key_values=None, **kwargs):
+                target_masks=None, window_start=None, past_key_values=None, match_groups=None, **kwargs):
         if cache is None:
             cache = past_key_values
         if protein_features is None:
@@ -328,7 +398,11 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
         counts = [len(t) for t in target_masks]
         assert which.sum(1).tolist() == counts, "frag_position/target mismatch"
         rows = which.nonzero()[:, 0]
-        if len(rows):
+        if len(rows) and self.config.architecture_version == "v3":
+            sam = self._packed_sam(protein_features, protein_attention_mask, h[which],
+                                   counts, target_masks, match_groups)
+            pos, truth_stack = sam["loss"], sam["truth"]
+        elif len(rows):
             width = protein_attention_mask.size(1)
             truth = []
             sizes = protein_attention_mask.sum(1).tolist()
@@ -374,14 +448,17 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
             steps.append(last.clone() if output.size(1) > 1 else last)
 
         kwargs.update(output_hidden_states=False, return_dict_in_generate=True)
-        handle = self.model.norm.register_forward_hook(capture_last_token)
+        text_only = (self.config.architecture_version == "v3" and position_refs is not None
+                     and all(ref is not None for ref in position_refs))
+        handle = None if text_only else self.model.norm.register_forward_hook(capture_last_token)
         try:
             ids = super().generate(inputs_embeds=x, attention_mask=attention_mask, **kwargs).sequences
         finally:
-            handle.remove()
+            if handle is not None:
+                handle.remove()
         if not ids.size(1):
             return dict(generated_texts=[""] * len(x), per_sample_masks=results)
-        if len(steps) != ids.size(1):
+        if not text_only and len(steps) != ids.size(1):
             raise RuntimeError(f"Expected one norm output per generated token, got {len(steps)} for {ids.size(1)}")
 
         # Keep the first EOS in the decoded text, just like unbatched generate.
@@ -401,13 +478,19 @@ class ProteinQwen35ForCausalLM(Qwen3_5ForCausalLM):
                 if token in stops:
                     del tokens[i + 1:]
                     break
-                if token == self.config.frag_position_id:
+                if (token == self.config.frag_position_id and
+                        (self.config.architecture_version == "v2" or position_refs is None or position_refs[b] is None)):
                     rows.append(b)
                     prompts.append(steps[i][b])
         texts = tokenizer.batch_decode(sequences, skip_special_tokens=False)
         if rows:
             valid = protein_attention_mask[rows].bool()
-            probs = self.protein_sam(protein_features[rows], valid, torch.stack(prompts))["mask_probs"]
+            if self.config.architecture_version == "v3":
+                counts = [rows.count(b) for b in range(len(x))]
+                probs = self._packed_sam(protein_features, protein_attention_mask,
+                                         torch.stack(prompts), counts)["mask_probs"]
+            else:
+                probs = self.protein_sam(protein_features[rows], valid, torch.stack(prompts))["mask_probs"]
             spans = decode_masks_to_spans(probs, valid, threshold)
             for i, b in enumerate(rows):
                 offset = int(window_start[b]) if window_start is not None else 0
