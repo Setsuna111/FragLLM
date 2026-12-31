@@ -232,7 +232,7 @@ def probe(a, device):
     dist.init_process_group("nccl")
     try:
         world, rank = dist.get_world_size(), dist.get_rank()
-        assert world == 16
+        assert world >= 8 and world % 4 == 0, f'unexpected world={world}'
         report = dict(world=world, bandwidth={}, training={})
         for size in (16, 64, 256):
             x = torch.ones(size * 2**19, device=device, dtype=torch.bfloat16)

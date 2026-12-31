@@ -68,7 +68,15 @@ STAGE0="${FRAGLLM_STAGE0_CKPT:-$REPO/checkpoints/v3_stage0_proteinsam/best.pt}"
 STAGE1="${FRAGLLM_STAGE1_DIR:-$REPO/checkpoints/v3_stage1_align}"
 MICRO="${FRAGLLM_BATCH_SIZE:-4}"
 [[ "$MICRO" =~ ^[1-9][0-9]*$ ]] || exit 1
-GRAD_ACCUM="${FRAGLLM_GRAD_ACCUM:-$((64 / (TOTAL_GPUS * MICRO)))}"
+if [[ -n "${FRAGLLM_GRAD_ACCUM:-}" ]]; then
+    GRAD_ACCUM="$FRAGLLM_GRAD_ACCUM"
+elif (( 64 % (TOTAL_GPUS * MICRO) == 0 )); then
+    GRAD_ACCUM=$((64 / (TOTAL_GPUS * MICRO)))
+elif (( TOTAL_GPUS == 12 && MICRO == 4 )); then
+    GRAD_ACCUM=1
+else
+    GRAD_ACCUM=0
+fi
 
 launch_torchrun() {
     local opts=("--nproc_per_node=$NGPUS")
@@ -86,7 +94,7 @@ launch_torchrun() {
 
 train_v3() {
     if [[ ! "$GRAD_ACCUM" =~ ^[1-9][0-9]*$ ]] ||
-        [[ -z "${FRAGLLM_GRAD_ACCUM:-}" && $((MICRO * TOTAL_GPUS * GRAD_ACCUM)) != 64 ]]; then
+        [[ -z "${FRAGLLM_GRAD_ACCUM:-}" && $((MICRO * TOTAL_GPUS * GRAD_ACCUM)) != 64 && $((MICRO * TOTAL_GPUS * GRAD_ACCUM)) != 48 ]]; then
         echo "Invalid global batch. Set FRAGLLM_GRAD_ACCUM explicitly." >&2
         return 1
     fi

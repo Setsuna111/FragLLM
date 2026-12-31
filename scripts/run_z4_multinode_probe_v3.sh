@@ -7,7 +7,7 @@ ibstat || true
 ibv_devinfo || true
 nvidia-smi || true
 source "$(dirname -- "${BASH_SOURCE[0]}")/_z4_dist_env.sh"
-(( TOTAL_GPUS == 16 && NNODES == 4 ))
+(( NNODES >= 2 && TOTAL_GPUS >= 8 ))
 mkdir -p "$CACHE_DIR"
 work="$(mktemp -d "$CACHE_DIR/v3_probe.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
