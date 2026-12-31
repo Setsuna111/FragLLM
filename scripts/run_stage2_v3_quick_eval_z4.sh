@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/_z4_dist_env.sh"
+enable_nfs_log "stage2_v3_quick_eval"
 (( NNODES == 1 && NGPUS == 4 ))
 model="${FRAGLLM_EVAL_MODEL_DIR:-$REPO/checkpoints/v3_stage2_main_merged}"
 out="${FRAGLLM_EVAL_OUT_DIR:-$REPO/eval_results_v3/v3_stage2_main}"

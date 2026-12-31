@@ -58,6 +58,13 @@ fi
 [[ -x "$PY" ]] || { echo "Cannot locate fragllm_qwen35 Python" >&2; exit 1; }
 export SAFETENSORS_FAST_GPU=1 DS_IGNORE_CUDA_DETECTION=1 DS_SKIP_CUDA_CHECK=1
 export TRITON_CACHE_DIR=/tmp/fragllm_triton_cache TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+if (( NNODES > 1 )) && [[ -z "${NCCL_SOCKET_IFNAME:-}" ]]; then
+    _def_if="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+    if [[ -n "$_def_if" && "$_def_if" != "lo" ]]; then
+        export NCCL_SOCKET_IFNAME="$_def_if"
+        export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-$_def_if}"
+    fi
+fi
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 CACHE_DIR="${FRAGLLM_CACHE_DIR:-$ROOT/cache}"
 export HF_HOME="$CACHE_DIR/huggingface" TORCH_HOME="$CACHE_DIR/torch" XDG_CACHE_HOME="$CACHE_DIR/xdg"
@@ -77,6 +84,16 @@ elif (( TOTAL_GPUS == 12 && MICRO == 4 )); then
 else
     GRAD_ACCUM=0
 fi
+
+
+enable_nfs_log() {
+    local tag="$1"
+    local logdir="$REPO/checkpoints/v3_logs"
+    mkdir -p "$logdir"
+    local logfile="$logdir/${tag}_node${NODE_RANK}_$(date +%m%d_%H%M%S)_$$.log"
+    exec > >(tee -a "$logfile") 2>&1
+    echo "NFS_LOG=$logfile host=$(hostname) node=$NODE_RANK/$NNODES master=${MASTER_ADDR:-none}:${MASTER_PORT:-none} ifname=${NCCL_SOCKET_IFNAME:-auto}"
+}
 
 launch_torchrun() {
     local opts=("--nproc_per_node=$NGPUS")

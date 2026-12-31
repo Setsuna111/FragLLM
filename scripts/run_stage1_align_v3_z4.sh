@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/_z4_dist_env.sh"
+enable_nfs_log "stage1_align_v3"
 train_v3 --stage 1 --stage0 "$STAGE0" --output-dir "$STAGE1" --epochs 1.5 \
     --lr 1e-4 --sam-lr 1e-5 --position-loss-weight 5.0 --discovery-weight 2.0 \
     --lr-scheduler cosine_min_lr --save-steps "${FRAGLLM_SAVE_STEPS:-938}"
