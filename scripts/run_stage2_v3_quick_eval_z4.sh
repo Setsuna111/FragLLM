@@ -20,7 +20,7 @@ trap 'exit 143' TERM INT
 for ((rank=0; rank<NGPUS; rank++)); do
     "$PY" -m scripts.infer_fragllm_v2 "${common[@]}" --merged-model "$model" --feature-store "$store" \
         --esm-path "$ROOT/pretrained_model/esm2_t36_3B_UR50D" --device "cuda:$rank" --shard-rank "$rank" \
-        --batch-size "${FRAGLLM_INFER_BATCH_SIZE:-8}" --max-new-tokens 1024 --resume &
+        --batch-size "${FRAGLLM_INFER_BATCH_SIZE:-16}" --max-new-tokens 1024 --resume &
     workers+=("$!")
 done
 for pid in "${workers[@]}"; do wait "$pid"; done

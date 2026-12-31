@@ -83,7 +83,7 @@ if [[ -n "${FRAGLLM_GRAD_ACCUM:-}" ]]; then
 elif (( 64 % (TOTAL_GPUS * MICRO) == 0 )); then
     GRAD_ACCUM=$((64 / (TOTAL_GPUS * MICRO)))
 elif (( TOTAL_GPUS == 12 && MICRO == 4 )); then
-    GRAD_ACCUM=1
+    GRAD_ACCUM=2
 else
     GRAD_ACCUM=0
 fi
@@ -114,7 +114,7 @@ launch_torchrun() {
 
 train_v3() {
     if [[ ! "$GRAD_ACCUM" =~ ^[1-9][0-9]*$ ]] ||
-        [[ -z "${FRAGLLM_GRAD_ACCUM:-}" && $((MICRO * TOTAL_GPUS * GRAD_ACCUM)) != 64 && $((MICRO * TOTAL_GPUS * GRAD_ACCUM)) != 48 ]]; then
+        [[ -z "${FRAGLLM_GRAD_ACCUM:-}" && $((MICRO * TOTAL_GPUS * GRAD_ACCUM)) != 64 && $((MICRO * TOTAL_GPUS * GRAD_ACCUM)) != 96 ]]; then
         echo "Invalid global batch. Set FRAGLLM_GRAD_ACCUM explicitly." >&2
         return 1
     fi
@@ -131,9 +131,15 @@ stage2_v3() {
     local variant=$1 rank=$2 alpha=$3 rate=$4 marker=$5
     local out="$REPO/checkpoints/v3_stage2_$variant"
     local merged="${out}_merged"
+    local sam_rate="3e-6"
+    if (( MICRO * TOTAL_GPUS * GRAD_ACCUM == 96 )); then
+        sam_rate="3.6e-6"
+        if [[ "$rate" == "7e-5" ]]; then rate="8.5e-5"; fi
+        if [[ "$rate" == "6e-5" ]]; then rate="7.3e-5"; fi
+    fi
     train_v3 --stage 2 --stage1 "$STAGE1" --output-dir "$out" --epochs 3.0 \
         --lora-r "$rank" --lora-alpha "$alpha" --lora-dropout 0.05 --weight-decay 0.01 \
-        --lr "$rate" --sam-lr 3e-6 --position-loss-weight 2.0 --disjoint-mask-repulsion 0.0 \
+        --lr "$rate" --sam-lr "$sam_rate" --position-loss-weight 2.0 --disjoint-mask-repulsion 0.0 \
         --lr-scheduler wsd --wsd-warmup-ratio 0.05 --wsd-stable-ratio 0.75 --discovery-weight 2.5 \
         --ligand-freq-weighting --max-sample-weight 6.0 --hard-neg-boost 2.2 --easy-neg-boost 1.4 \
         --discovery-complex-boost 1.5 --save-steps "${FRAGLLM_SAVE_STEPS:-469}" \
@@ -149,5 +155,10 @@ stage2_v3() {
             mv "$merged/.verified.tmp" "$merged/.merge_verified"
         fi
         echo "$marker"
+    else
+        for ((_w=0; _w<180; _w++)); do
+            [[ -s "$merged/.merge_verified" ]] && break
+            sleep 5
+        done
     fi
 }
