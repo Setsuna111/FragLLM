@@ -58,12 +58,15 @@ fi
 [[ -x "$PY" ]] || { echo "Cannot locate fragllm_qwen35 Python" >&2; exit 1; }
 export SAFETENSORS_FAST_GPU=1 DS_IGNORE_CUDA_DETECTION=1 DS_SKIP_CUDA_CHECK=1
 export TRITON_CACHE_DIR=/tmp/fragllm_triton_cache TORCH_NCCL_ASYNC_ERROR_HANDLING=1
-if (( NNODES > 1 )) && [[ -z "${NCCL_SOCKET_IFNAME:-}" ]]; then
-    _def_if="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
-    if [[ -n "$_def_if" && "$_def_if" != "lo" ]]; then
-        export NCCL_SOCKET_IFNAME="$_def_if"
-        export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-$_def_if}"
+if (( NNODES > 1 )); then
+    if [[ -z "${NCCL_SOCKET_IFNAME:-}" ]]; then
+        if [[ -d /sys/class/net/eth0 ]]; then
+            export NCCL_SOCKET_IFNAME="eth0"
+            export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-eth0}"
+        fi
     fi
+    export NCCL_SOCKET_NTHREADS="${NCCL_SOCKET_NTHREADS:-4}"
+    export NCCL_NSOCKS_PERTHREAD="${NCCL_NSOCKS_PERTHREAD:-4}"
 fi
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 CACHE_DIR="${FRAGLLM_CACHE_DIR:-$ROOT/cache}"

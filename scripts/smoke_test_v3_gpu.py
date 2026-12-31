@@ -259,7 +259,7 @@ def probe(a, device):
         configure_activation(model, os.getenv("FRAGLLM_ACT_CKPT", "selective"))
         model = model.train().to(device)
         opt = make_optimizer(model, 1)
-        ddp = torch.nn.parallel.DistributedDataParallel(model, device_ids=[device.index])
+        ddp = torch.nn.parallel.DistributedDataParallel(model, device_ids=[device.index], init_sync=False, broadcast_buffers=False)
         seqs, _, rows, long = sample_inputs(a.data_dir)
         ds = SwissProtV2Dataset(tok, rows=rows + [long], feature_store=a.feature_store, dataset_version="v3",
                                  sequences={k: v["sequence"] for k, v in seqs.items()})
@@ -267,7 +267,7 @@ def probe(a, device):
         batches = [batch_to(SwissProtV2Collator(tok)(examples[i:i+4]), device) for i in (0, 1)]
         for accum in ([1, 2] if a.probe_accum2 else [1]):
             residues = 0
-            for step in range(-2, 20):
+            for step in range(-2, 10):
                 if step == 0:
                     torch.cuda.reset_peak_memory_stats()
                     torch.cuda.synchronize()
@@ -287,9 +287,9 @@ def probe(a, device):
             dist.all_reduce(residues)
             peak = torch.tensor(torch.cuda.max_memory_allocated()/2**30, device=device)
             dist.all_reduce(peak, op=dist.ReduceOp.MAX)
-            report["training"][str(accum)] = dict(steps=20, grad_accum=accum, peak_GiB=peak.item(),
-                                                   seconds_per_step=dt/20, aa_per_second=residues.item()/dt,
-                                                   samples_per_second=20 * accum * 4 * world/dt)
+            report["training"][str(accum)] = dict(steps=10, grad_accum=accum, peak_GiB=peak.item(),
+                                                   seconds_per_step=dt/10, aa_per_second=residues.item()/dt,
+                                                   samples_per_second=10 * accum * 4 * world/dt)
         report["elapsed_s"] = time.perf_counter() - start
         if rank == 0:
             _publish(a.work_dir / "probe.json", report)
